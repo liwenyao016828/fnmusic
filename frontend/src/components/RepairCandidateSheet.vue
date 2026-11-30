@@ -1,9 +1,9 @@
 <template>
-  <SideSheet v-model="open" :title="sheetTitle" :subtitle="item ? item.name || baseName(item.path) : ''">
+  <SideSheet v-model="open" :title="sheetTitle" :subtitle="item ? item.title || item.name || baseName(item.path) : ''">
     <div class="space-y-3">
       <!-- 当前文件：让用户先看清「为什么要换」 -->
       <div class="rounded-[var(--ys-radius-control)] bg-[var(--ys-surface-sunken)] px-3 py-2">
-        <div class="text-[11px] text-[var(--ys-text-muted)]">当前文件</div>
+        <div class="text-[11px] text-[var(--ys-text-muted)]">{{ isLive ? '当前 Live 文件' : '当前文件' }}</div>
         <div class="mt-1 flex flex-wrap items-baseline gap-x-3 gap-y-1 text-[12px] text-[var(--ys-text)]">
           <span class="ys-num">{{ currentMeta }}</span>
           <span v-if="issueText" class="text-[var(--ys-danger)]">{{ issueText }}</span>
@@ -11,10 +11,11 @@
         <div v-if="item && (item.title || item.artist)" class="mt-1 truncate text-[11px] text-[var(--ys-text-muted)]">
           {{ [item.title, item.artist].filter(Boolean).join(' · ') }}
         </div>
+        <div v-if="isLive && item?.path" class="mt-1 break-all font-mono text-[10px] text-[var(--ys-text-aux)]">{{ item.path }}</div>
       </div>
 
-      <!-- 搜索行：关键词可以改，改完就地重搜 -->
-      <div class="flex items-center gap-2">
+      <!-- 普通修复可编辑关键词；Live 只展示服务端核验过的原版录音，绝不走普通搜索/预检。 -->
+      <div v-if="!isLive" class="flex items-center gap-2">
         <input
           v-model="keyword"
           type="search"
@@ -29,25 +30,38 @@
       </div>
 
       <InlineNotice v-if="errorText" :text="errorText" />
+      <button v-if="isLive && errorText && !lastResult" type="button" class="ys-btn ys-btn-sm" :disabled="searching || replacing" @click="loadLiveCandidates">重新核验</button>
+      <div v-if="isLive && searching" class="ys-empty flex items-center justify-center gap-2">
+        <Loader2 class="h-3.5 w-3.5 animate-spin" />正在核验原版录音…
+      </div>
+      <div v-else-if="isLive && !rows.length && !errorText" class="ys-empty">
+        {{ lastResult ? '替换已完成。可以关闭抽屉查看结果。' : '没有找到符合条件的原版录音。这里仅显示服务端核验通过的原始录音；可以稍后重试或保留当前文件。' }}
+        <button v-if="!lastResult" type="button" class="ys-btn ys-btn-sm mt-2" :disabled="searching || replacing" @click="loadLiveCandidates">重新核验</button>
+      </div>
 
       <!-- 换完的结果：前后一眼可比 -->
       <div
         v-if="lastResult"
         class="rounded-[var(--ys-radius-control)] border border-[var(--ys-border)] px-3 py-2 text-[12px]"
       >
-        <div class="font-medium text-[var(--ys-text)]">已替换</div>
-        <div class="mt-1 text-[11px] text-[var(--ys-text-muted)]">{{ lastResult.note || '文件已覆盖' }}</div>
+        <div class="font-medium text-[var(--ys-text)]">{{ isLive ? 'Live 替换完成' : '已替换' }}</div>
+        <div v-if="isLive && lastResult.path" class="mt-1 break-all font-mono text-[10px] text-[var(--ys-text-muted)]">{{ lastResult.path }}</div>
+        <div class="mt-1 text-[11px] text-[var(--ys-text-muted)]">{{ lastResult.note || (isLive ? '文件已替换' : '文件已覆盖') }}</div>
         <div class="mt-1.5 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-[11px] ys-num">
           <span class="text-[var(--ys-text-muted)]">替换前</span>
           <span>{{ audioMeta(lastResult.before) }}</span>
           <span class="text-[var(--ys-text-muted)]">替换后</span>
           <span class="text-[var(--ys-accent)]">{{ audioMeta(lastResult.after) }}</span>
+          <template v-if="isLive && lastResult.backup_path">
+            <span class="text-[var(--ys-text-muted)]">回收站</span>
+            <span class="break-all">{{ lastResult.backup_path }}</span>
+          </template>
         </div>
       </div>
 
       <!-- 候选列表 -->
-      <div v-if="searching && !rows.length" class="ys-empty">正在搜各平台的版本…</div>
-      <div v-else-if="!rows.length" class="ys-empty">
+      <div v-if="searching && !rows.length && !isLive" class="ys-empty">正在搜各平台的版本…</div>
+      <div v-else-if="!rows.length && !isLive" class="ys-empty">
         没搜到别的版本。可以改改关键词再搜一次 —— 也可以在文件名里补上歌手名试试。
       </div>
       <ul v-else class="divide-y divide-[var(--ys-border)]">
@@ -56,7 +70,7 @@
             type="button"
             class="flex w-full items-center gap-2.5 py-2 text-left ys-press"
             :class="probeDead(c) ? 'opacity-50' : ''"
-            :disabled="replacing || probeDead(c)"
+            :disabled="replacing || searching || (!isLive && probeDead(c))"
             :title="probeDead(c) ? `这个版本用不了：${c.probe.reason}` : ''"
             @click="pick(c)"
           >
@@ -85,6 +99,9 @@
               <span class="ys-cell block text-[11px] text-[var(--ys-text-muted)]">
                 {{ [c.singer, c.album].filter(Boolean).join(' · ') || '—' }}
               </span>
+              <span v-if="c.version === '翻唱' && c.originalArtist" class="ys-cell block text-[11px] text-[var(--ys-text-muted)]" :title="`平台标注原唱：${c.originalArtist}`">
+                原唱：{{ c.originalArtist }}
+              </span>
               <!-- 预检说这条用不了：把原因摆出来，别让用户点了才知道 -->
               <span v-if="probeDead(c)" class="mt-0.5 block text-[11px] text-[var(--ys-danger)]">
                 {{ c.probe.reason || '这个版本取不到直链' }}
@@ -101,7 +118,7 @@
             v-if="armedKey === c.key"
             class="mb-2 rounded-[var(--ys-radius-control)] border border-[var(--ys-danger)] px-2.5 py-2 text-[11px]"
           >
-            <span class="text-[var(--ys-text)]">用这个版本 <b>覆盖</b> 原文件？原文件会被直接替换，不保留旧的那份。</span>
+            <span class="text-[var(--ys-text)]">{{ isLive ? '确认用这个原版录音替换当前 Live 文件？原文件会移到回收站，可按下方路径找回。' : '用这个版本覆盖原文件？原文件会被直接替换，不保留旧的那份。' }}</span>
             <span class="mt-1.5 flex gap-2">
               <button class="ys-btn ys-btn-danger ys-btn-sm" :disabled="replacing" @click="confirmReplace(c)">
                 <Loader2 v-if="replacing" class="h-3.5 w-3.5 animate-spin" />
@@ -114,17 +131,16 @@
       </ul>
 
       <!-- 预检进度：只占一行，别做成阻塞式 loading -->
-      <div v-if="probing" class="flex items-center gap-1.5 text-[11px] text-[var(--ys-text-muted)]">
+      <div v-if="!isLive && probing" class="flex items-center gap-1.5 text-[11px] text-[var(--ys-text-muted)]">
         <Loader2 class="h-3 w-3 animate-spin" />
         正在检测这些版本能不能取到直链…
       </div>
-      <div v-else-if="probeNote" class="text-[11px] text-[var(--ys-text-muted)]">{{ probeNote }}</div>
+      <div v-else-if="!isLive && probeNote" class="text-[11px] text-[var(--ys-text-muted)]">{{ probeNote }}</div>
     </div>
 
     <template #footer>
       <p class="text-[11px] leading-relaxed text-[var(--ys-text-muted)]">
-        换掉的是文件本身：扩展名、码率、时长都以新文件为准。原来的坏文件不另存 ——
-        要保险的话，先在「快照」段拍一张。
+        {{ isLive ? '只替换你确认的这一首。原文件会移到曲目原目录下的 .tidy_trash 子目录；需要恢复时可按下方回收站路径找回。替换结果以服务端返回为准。' : '换掉的是文件本身：扩展名、码率、时长都以新文件为准。原来的坏文件不另存 —— 要保险的话，先在「快照」段拍一张。' }}
       </p>
     </template>
   </SideSheet>
@@ -145,7 +161,7 @@ import { computed, ref, watch } from 'vue'
 import { Loader2 } from 'lucide-vue-next'
 import SideSheet from './SideSheet.vue'
 import InlineNotice from './InlineNotice.vue'
-import { RepairAPI, SearchAPI } from '../api/client'
+import { LiveReplaceAPI, RepairAPI, SearchAPI } from '../api/client'
 import { platformName } from '../services/libraryFields'
 import { qualityLabel as baseQualityLabel } from '../engine/quality'
 import { fail as failText } from '../services/userMsg'
@@ -159,15 +175,22 @@ const props = defineProps({
   modelValue: { type: Boolean, default: false },
   /** `{path, name, title, artist, duration_sec, container, kbps, size, kind, detail}` */
   item: { type: Object, default: null },
+  /** repair 保持原搜索/预检流程；live 只读取服务端核验过的原版候选。 */
+  mode: { type: String, default: 'repair' },
 })
-const emit = defineEmits(['update:modelValue', 'replaced'])
+const emit = defineEmits(['update:modelValue', 'replaced', 'busy-change'])
+const isLive = computed(() => props.mode === 'live')
 
 /** 只检前多少个候选：后端上限 40，排序已把最可能的放最前面，再多也没人看。 */
 const PROBE_LIMIT = 40
 
 const open = computed({
   get: () => props.modelValue,
-  set: (v) => emit('update:modelValue', v),
+  // A confirmed replacement cannot be cancelled once the server starts writing the file.
+  set: (v) => {
+    if (!v && replacing.value) return
+    emit('update:modelValue', v)
+  },
 })
 
 const keyword = ref('')
@@ -177,6 +200,10 @@ const rows = ref([])
 const errorText = ref('')
 const armedKey = ref('')
 const lastResult = ref(null)
+const liveRevision = ref('')
+const liveBefore = ref(null)
+let requestGeneration = 0
+watch(replacing, (busy) => emit('busy-change', busy))
 /** 可用性预检：正在检测 / 一句结论（检测完给个汇总，别让人以为没发生） */
 const probing = ref(false)
 const probeNote = ref('')
@@ -185,12 +212,14 @@ let probeGen = 0
 
 const sheetTitle = computed(() => {
   const it = props.item
+  if (isLive.value) return '选择原版录音'
   if (!it) return '换一个版本'
   const kindText = { ext_mismatch: '格式不对', too_short: '时长过短', fake_lossless: '假无损' }[it.kind] || ''
   return kindText ? `换版本 · ${kindText}` : '换一个版本'
 })
 
 const currentMeta = computed(() => {
+  if (isLive.value && liveBefore.value) return audioMeta(liveBefore.value)
   const it = props.item
   if (!it) return '—'
   return [
@@ -228,7 +257,7 @@ function audioMeta(info) {
     info.container ? String(info.container).toUpperCase() : '',
     formatDuration(info.duration_sec),
     formatSize(info.size),
-    info.kbps ? `${Math.round(info.kbps)} kbps` : '',
+    (info.nominal_kbps || info.kbps) ? `${Math.round(info.nominal_kbps || info.kbps)} kbps` : '',
   ].filter(Boolean).join(' · ')
 }
 
@@ -284,6 +313,32 @@ async function probeRows(gen) {
   }
 }
 
+async function loadLiveCandidates() {
+  const it = props.item
+  if (!it?.path) return
+  const generation = ++requestGeneration
+  searching.value = true
+  errorText.value = ''
+  armedKey.value = ''
+  rows.value = []
+  liveRevision.value = ''
+  liveBefore.value = null
+  try {
+    const res = await LiveReplaceAPI.candidates(it.path)
+    if (generation !== requestGeneration || !props.modelValue) return
+    if (res?.code !== 200) throw new Error(res?.message || '候选获取失败')
+    const data = res.data || {}
+    liveRevision.value = String(data.revision || '')
+    liveBefore.value = data.before || null
+    // 这里只展示服务端核验的版本，不再走普通搜索或预检。
+    rows.value = candidateRows(Array.isArray(data.list) ? data.list : [], 0, { keyword: it.base_title })
+  } catch (e) {
+    if (generation === requestGeneration) errorText.value = failText('获取原版录音', e, '没有找到可用的原版录音，可以稍后重试')
+  } finally {
+    if (generation === requestGeneration) searching.value = false
+  }
+}
+
 async function search() {
   const kw = keyword.value.trim()
   if (!kw) return
@@ -296,15 +351,11 @@ async function search() {
     // 12s 预算：聚合全部平台实测能到 50s 以上（被最慢的平台拖住），远超 axios
     // 默认的 30s —— 不点名预算的话抽屉就是「搜 60 秒然后超时报错」。到点后端把
     // 已经回来的平台结果先交出来（budget_hit=true），洛雪自己的预算是 8s，赶得上。
-    const data = await SearchAPI.search(kw, 'all', 1, 30, 'lx', 12000)
+    const data = await SearchAPI.search(kw, 'all', 1, 30, 'lx', 12000, true)
     // /api/search 的信封把 list 放在顶层，同时也镜像一份在 data 里 —— 两种都认
     const payload = (data && (data.data || data)) || {}
     const it = props.item || {}
-    rows.value = candidateRows(payload.list, it.duration_sec || 0, {
-      keyword: kw,
-      // 原唱/翻唱按「原文件歌手」判，不是按搜索框里的词 —— 搜索框现在只有歌名
-      artist: it.artist || '',
-    })
+    rows.value = candidateRows(payload.list, it.duration_sec || 0, { keyword: kw })
     const hit = payload.budget_hit ? '（已到等待上限，只含先返回的平台）' : ''
     logInfo(`修复替换：搜「${kw}」得到 ${rows.value.length} 个版本${hit}`)
     if (rows.value.length) probeRows(gen)
@@ -325,49 +376,78 @@ function pick(c) {
 
 async function confirmReplace(c) {
   const it = props.item
-  if (!it || !it.path) return
+  if (!it || !it.path || replacing.value) return
+  if (isLive.value && !liveRevision.value) {
+    errorText.value = '候选信息已失效，请重新获取原版录音'
+    return
+  }
+  const generation = requestGeneration
   replacing.value = true
   errorText.value = ''
   try {
-    const res = await RepairAPI.replace({
-      path: it.path,
-      platform: c.platform,
-      platform_id: c.platformId,
-      title: c.name,
-      artist: c.singer,
-      album: c.album,
-      duration: Math.round(c.durationSec || 0),
-      quality: c.quality,
-      cover_url: c.cover,
-    })
+    const res = isLive.value
+      ? await LiveReplaceAPI.replace({ path: it.path, revision: liveRevision.value, platform: c.platform, platform_id: c.platformId })
+      : await RepairAPI.replace({
+        path: it.path,
+        platform: c.platform,
+        platform_id: c.platformId,
+        title: c.name,
+        artist: c.singer,
+        album: c.album,
+        duration: Math.round(c.durationSec || 0),
+        quality: c.quality,
+        cover_url: c.cover,
+      })
+    if (generation !== requestGeneration) return
+    if (res?.code !== 200 || (isLive.value && !res.data?.ok)) throw new Error(res?.message || res?.data?.note || '服务端没有确认替换成功')
     // 后端统一信封（{code,message,data}），替换结果在 data 里
-    const result = (res && res.data) || null
+    const result = res.data
     lastResult.value = result
+    if (isLive.value) {
+      // The file has changed, so the prior revision/candidate list must not be reused.
+      liveRevision.value = ''
+      rows.value = []
+    }
     armedKey.value = ''
-    logInfo(`修复替换：${baseName(it.path)} ← ${platformLabel(c.platform)} ${c.name}`)
-    // 进度条：修好一首，那一类的「还剩」就该减一（后端快照已就地更新）。
-    notifyTidyProgress()
+    logInfo(`${isLive.value ? 'Live 替换' : '修复替换'}：${baseName(it.path)} ← ${platformLabel(c.platform)} ${c.name}`)
+    // 普通修复仍刷新整理页进度；Live 只更新自己的列表，不混入 repair 统计。
+    if (!isLive.value) notifyTidyProgress()
     emit('replaced', { item: it, candidate: c, result })
   } catch (e) {
-    errorText.value = failText('修复替换：覆盖文件', e, '替换失败，原文件没动')
+    if (generation === requestGeneration) errorText.value = failText(isLive.value ? 'Live 替换' : '修复替换：覆盖文件', e, '替换失败，请稍后重试')
   } finally {
-    replacing.value = false
+    if (generation === requestGeneration) replacing.value = false
   }
 }
 
 watch(
-  () => props.modelValue,
-  (v) => {
-    if (!v) return
+  () => [props.modelValue, props.item?.path, props.mode],
+  ([isOpen]) => {
+    if (!isOpen && replacing.value) return
+    requestGeneration += 1
+    if (!isOpen) {
+      searching.value = false
+      rows.value = []
+      liveRevision.value = ''
+      armedKey.value = ''
+      return
+    }
     const it = props.item
     lastResult.value = null
     errorText.value = ''
     armedKey.value = ''
     rows.value = []
+    liveRevision.value = ''
     probing.value = false
     probeNote.value = ''
     probeGen += 1
-    // 只填歌名（用户 2026-11-25 明确）：拼歌手只会把搜索结果带偏
+    if (isLive.value) {
+      liveBefore.value = it?.liveResult?.before || null
+      if (it?.liveResult?.ok) lastResult.value = it.liveResult
+      else loadLiveCandidates()
+      return
+    }
+    // 普通修复保持既有行为：只填歌名，打开即搜索并做可用性预检。
     keyword.value = candidateKeyword(it && (it.title || baseName(it.path)), it && it.artist)
     if (keyword.value) search()
   },

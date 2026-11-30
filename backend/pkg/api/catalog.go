@@ -359,6 +359,7 @@ func APICatalog(baseURL string) []Endpoint {
 				{Name: "page_size", In: "query", Desc: "每页条数，默认 20，上限 50"},
 				{Name: "include", In: "query", Desc: "额外来源，逗号分隔，目前支持 lx（洛雪音源脚本）。缺省不含"},
 				{Name: "budget_ms", In: "query", Desc: "最多等多久（毫秒，上限 120000），到点只返回已经回来的平台结果。缺省 0 = 等全"},
+				{Name: "credits", In: "query", Desc: "填 1 时补取原唱/翻唱证据（version_type / original_artist）。缺省不补"},
 			},
 			Example: "curl '" + baseURL + "/api/search?q=周杰伦%20夜曲&source=all&include=lx'",
 			Notes: "不需要浏览器（`include=lx` 要洛雪宿主在跑）。`include=lx` 的 source 形如 `lx:wy`，可直接喂给 /api/library/repair/replace 的 platform，" +
@@ -537,6 +538,14 @@ func APICatalog(baseURL string) []Endpoint {
 				"它跟在配置里的 lx_server_enabled 是同一个开关，改配置后不重启也能用这条接口生效。",
 		},
 		{
+			Method: http.MethodGet, Path: "/api/lx/cool", Summary: "洛雪取音的按源冷却状态（哪个源被限流 / 还剩多久 / 最后失败原因）", Category: catSources,
+			Example: "curl " + baseURL + "/api/lx/cool",
+			Notes: "只读。一个源连续 2 次传输层失败就冷却 30s 起、翻倍封顶 5 分钟，" +
+				"按源隔离（别的源照常取音）。items 为空 = 现在没有源在冷却。" +
+				"「这首不行」这类真结论不触发冷却，也不写负缓存。",
+			Requires: "none",
+		},
+		{
 			Method: http.MethodGet, Path: "/api/sources", Summary: "列出已导入音源与当前激活音源", Category: catSources,
 			Example:  "curl " + baseURL + "/api/sources",
 			Requires: "none",
@@ -694,7 +703,7 @@ func APICatalog(baseURL string) []Endpoint {
 		{
 			Method: http.MethodGet, Path: "/api/download/backend/queue", Summary: "读取后端下载队列", Category: catDownload,
 			Example: "curl " + baseURL + "/api/download/backend/queue",
-			Notes:   "状态枚举：pending / downloading / paused / success / failed / stopped；返回 stats 与整队暂停位 paused。最新加入的在前。",
+			Notes:   "状态枚举：pending / downloading / paused / success / failed / stopped；返回 stats 与整队暂停位 paused；最新加入的在前。pending 带 queue_pos（1 = 下一条被领走的），downloading 带 progress（百分比 / 速度 / 剩余秒 / 当前源）。",
 		},
 		{
 			Method: http.MethodPost, Path: "/api/download/backend/actions", Summary: "控制后端下载队列（暂停/继续/停止/重试/删除）", Category: catDownload,
@@ -708,7 +717,7 @@ func APICatalog(baseURL string) []Endpoint {
 		{
 			Method: http.MethodGet, Path: "/api/download/backend/status", Summary: "后端下载能力探测（可用渠道 / 是否已接管订阅）", Category: catDownload,
 			Example: "curl " + baseURL + "/api/download/backend/status",
-			Notes:   "ready=false 时 reason 说明原因（例如洛雪宿主未开启）；channels 列出 native/dl/lx 各自可用状态；subscriptions.managed=true 表示订阅自动下载已交给后端队列。",
+			Notes:   "ready=false 时 reason 说明原因；channels 列出 native/dl/lx 可用状态；subscriptions.managed=true 表示订阅已交给后端队列。sources 是各音源成绩与冷却（cooling / remain_ms），active_source 是正在用于下载的源，cooldown 是当前冷却设置。",
 		},
 		{
 			Method: http.MethodGet, Path: "/api/download/config", Summary: "读取下载目录配置", Category: catDownload,
@@ -1249,6 +1258,30 @@ func APICatalog(baseURL string) []Endpoint {
 			Notes:   "默认移入 .tidy_trash 而不是直接删除，误判可恢复；同名歌词与封面会一起搬走。",
 		},
 
+		{
+			Method: http.MethodPost, Path: "/api/library/live/scan", Summary: "扫描有现场版本标记的曲库文件", Category: catTidy,
+			Params:  []Param{{Name: "dir", In: "body", Desc: "已授权的曲库目录；省略时使用默认曲库目录"}},
+			Example: "curl -X POST " + baseURL + "/api/library/live/scan -H 'Content-Type: application/json' -d '{\"dir\":\"/vol1/Music\"}'",
+			Notes:   "只读扫描。返回 `{dir,scanned,tracks[],truncated,skipped_unreadable}`。候选接口使用 tracks 中的 path。",
+		},
+		{
+			Method: http.MethodPost, Path: "/api/library/live/candidates", Summary: "查找同曲目、由原唱发行的非现场录音", Category: catTidy,
+			Params:  []Param{{Name: "path", In: "body", Required: true, Desc: "扫描返回的现场文件绝对路径"}},
+			Example: "curl -X POST " + baseURL + "/api/library/live/candidates -H 'Content-Type: application/json' -d '{\"path\":\"/vol1/Music/Singer - Song (Live).mp3\"}'",
+			Notes:   "返回 `{revision,list[],before}`。依据网易云的原唱标注和曲目身份核验；没有可靠候选时 list 为空。revision 有效期 15 分钟。",
+		},
+		{
+			Method: http.MethodPost, Path: "/api/library/live/replace", Summary: "确认以一首核验过的原唱录音替换现场版", Category: catTidy,
+			Params: []Param{
+				{Name: "path", In: "body", Required: true, Desc: "获取候选时使用的现场文件路径"},
+				{Name: "revision", In: "body", Required: true, Desc: "候选接口返回的 revision"},
+				{Name: "platform", In: "body", Required: true, Desc: "选中候选的 source"},
+				{Name: "platform_id", In: "body", Required: true, Desc: "选中候选的 songmid"},
+			},
+			Notes: "写操作。原版下载和文件校验完成后才安装；现场原文件保留在同目录下的 .tidy_trash。" +
+				"返回 `{ok,path,backup_path,before,after,tier,note}`，目标文件变化或候选过期时需重新查询。",
+		},
+
 		// ── 歌曲修复（v2.35.0）──
 		{
 			Method: http.MethodPost, Path: "/api/library/repair/scan", Summary: "曲库管家：扫出音频不对的文件（格式不符 / 时长过短 / 假无损）", Category: catTidy,
@@ -1294,6 +1327,21 @@ func APICatalog(baseURL string) []Endpoint {
 			Notes: "返回 `{dir,total,items[{id,label,pending,done,covered,known,at,note}]}`，items 固定三类 meta/audio/quality。" +
 				"分母是**已评估**的歌而不是全库：音质扫描一次只探一部分，按全库算会把没查过的歌算成已完成。" +
 				"`known=false` = 这一类还没扫过，先跑对应的扫描接口。",
+		},
+
+		{
+			Method: http.MethodGet, Path: "/api/daily/prebuild", Summary: "每日推荐：读预构建开关与钟点", Category: catCharts,
+			Example: "curl '" + baseURL + "/api/daily/prebuild'",
+			Notes:   "返回 `{enabled,hour,running}`。`running` 是常驻循环在不在跑（与开关分开：改完钟点要重排）。缺省关。",
+		},
+		{
+			Method: http.MethodPost, Path: "/api/daily/prebuild", Summary: "每日推荐：打开/关闭预构建并改钟点", Category: catCharts,
+			Params: []Param{
+				{Name: "enabled", In: "body", Desc: "是否开启；省略 = 不改"},
+				{Name: "hour", In: "body", Desc: "每天几点算（1–23，本地时区）；省略 = 不改"},
+			},
+			Example: "curl -X POST " + baseURL + "/api/daily/prebuild -H 'Content-Type: application/json' -d '{\"enabled\":true,\"hour\":5}'",
+			Notes:   "保存后立刻重排常驻循环，不用重启。预构建会提前打上游（搜索/解析），所以缺省关，由用户显式打开。",
 		},
 
 		{

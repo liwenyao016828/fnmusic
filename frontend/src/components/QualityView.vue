@@ -17,22 +17,17 @@
     <SectionCard
       :icon="Gauge"
       title="替换音质"
-      sub="对比三条渠道能拿到的最高档位，勾选后替换本地文件"
+      :sub="liveMode ? '扫描 Live 录音，选择同曲目的原版录音后逐首替换' : '对比三条渠道能拿到的最高档位，勾选后替换本地文件'"
     >
-        <!-- 进度卡片（v2.37.0）：总数 / 已扫描 / 待替换 / 已修复，见 TidyProgress 的口径说明。 -->
-        <TidyProgress group="quality" class="mt-3" />
-
-        <!-- 控制行：范围 / 开始（running 就地变进度形态） / 停止 / 数量上限 -->
-        <div class="flex flex-wrap items-center gap-2">
-          <!-- `swipe-no-drag`：这是页内筛选器，不是页面分段器。不标的话它自己也是
-               `[role="tablist"]`，手指压在上面横划会被 SwipePager 判成「换分段」，
-               而实际应该什么都不做（见 SwipePager.pickLevel 的第 4 条规则）。 -->
-          <SegmentedControl
-            class="swipe-no-drag q-scope basis-[13rem] shrink-0 grow-0"
-            :model-value="qMode"
-            :segments="qModeSegments"
-            @update:model-value="setQMode"
-          />
+      <div class="flex flex-wrap items-center gap-2">
+        <!-- 三个入口固定在同一排；窄屏让下方操作换行。阻止 SwipePager 将这里当成跨页导航。 -->
+        <SegmentedControl
+          class="swipe-no-drag w-64 max-w-full shrink-0 sm:w-72"
+          :model-value="liveMode ? 'live' : qMode"
+          :segments="replacementModes"
+          @update:model-value="setReplacementMode"
+        />
+        <div v-if="!liveMode" class="flex min-w-0 grow basis-60 flex-wrap items-center gap-2">
           <button
             type="button"
             class="ys-btn ys-btn-primary ys-press"
@@ -79,6 +74,11 @@
             条
           </label>
         </div>
+      </div>
+
+      <div v-show="!liveMode">
+        <!-- 进度卡片（v2.37.0）：总数 / 已扫描 / 待替换 / 已修复，见 TidyProgress 的口径说明。 -->
+        <TidyProgress group="quality" class="mt-3" />
 
         <!--
           换范围（仅看有损 / 全部曲库）只改**下一次**扫描的参数：后端的扫描是独立任务，
@@ -348,12 +348,15 @@
         -->
         <Teleport to="body">
           <SelectionBar
+            v-if="!liveMode"
             :count="qSelectedCount"
             :actions="[{ key: 'replace', label: '替换所选', icon: Replace, disabled: qBusy }]"
             @action="onQAction"
             @clear="qClearSelection"
           />
         </Teleport>
+      </div>
+      <LiveReplacePanel v-show="liveMode" class="mt-3" />
     </SectionCard>
   </PageShell>
 </template>
@@ -375,7 +378,8 @@ import SegmentedControl from './SegmentedControl.vue'
 import SelectionBar from './SelectionBar.vue'
 import TidyProgress from './TidyProgress.vue'
 import InlineNotice from './InlineNotice.vue'
-import { FileAudio, Gauge, Library, Replace, RotateCcw, Square } from 'lucide-vue-next'
+import LiveReplacePanel from './LiveReplacePanel.vue'
+import { FileAudio, Gauge, Library, MicVocal, Replace, RotateCcw, Square } from 'lucide-vue-next'
 import { QualityAPI, DEFAULT_AUTO_DOWNLOAD_CHANNELS } from '../api/client'
 import { fail as failText, apiError } from '../services/userMsg'
 import { ok as notifyOk, fail as notifyFail } from '../services/feedback'
@@ -395,6 +399,7 @@ function baseName(p) {
 }
 
 let onBeforeUnload = null
+const liveMode = ref(false)
 
 // ── 音质替换（需求 m02757/m02848；2026-10-29 从整理页独立成页）──
 //
@@ -408,23 +413,11 @@ let onBeforeUnload = null
 //  · 替换中在结果表下方给一条细进度条；收尾**只**增量刷新「最近替换」记录、把成功的行移出
 //    扫描队列（不整表重扫 —— 用户的滚动位置/勾选视角保持连续），失败把后端 error 写回该行。
 const Q_CHANNEL_LABELS = { lx: '洛雪', dl: 'musicdl', native: '原生' }
-/**
- * 「范围」两个选项（仅看有损 / 全部曲库）。
- *
- * ⚠️ 三个字段都不能省，2026-10-29 的「全部曲库只有一个灰色组件」就是这么来的：
- *  · `icon` —— SegmentedControl 的自适应降级到最后一档是「只留图标」，
- *    本页这两个选项原来**没有图标**，一旦降级，渲染出来的就是两个**空按钮**
- *    （实测各 16×12px、`<!--v-if-->`、`px-2` 无文字），也就是用户看到的"一坨灰色"；
- *  · `short` —— 中等宽度时用短名，降级也不会变成空白；
- *  · `desc`  —— 变成按钮的 title 气泡。
- * 另外组件是按 `boxEl.clientWidth` 判「放不放得下」的，而它在本页控制行里是个
- * **宽度由内容撑开**的 flex 子项：一旦渲染成纯图标就收缩成图标宽，下次继续判
- * 「放不下」→ 自锁在图标档（组件注释里警告过的那个坑）。所以调用处给了一个固定
- * 基准宽度（模板上的 `basis-[11rem]`），让它拿到真实可用宽度、稳定停在「图标+全名」。
- */
-const qModeSegments = [
-  { id: 'lossy', name: '仅看有损', short: '有损', icon: FileAudio, desc: '只扫有损文件 —— 无损的没什么可换的，扫它纯属浪费外呼' },
-  { id: 'all', name: '全部曲库', short: '全部', icon: Library, desc: '整库都扫（含无损）：慢一些，但不会漏掉无损目录里的低码率文件' },
+// Live 与两个音质范围共用入口。qMode 始终保留上次选中的音质扫描范围。
+const replacementModes = [
+  { id: 'lossy', name: '有损', icon: FileAudio, desc: '只扫描有损文件的音质' },
+  { id: 'all', name: '全部', icon: Library, desc: '扫描曲库内所有音频文件的音质，含无损' },
+  { id: 'live', name: 'Live 替换', icon: MicVocal, desc: '查找现场录音，选择已核验的原唱发行版' },
 ]
 const qMode = ref('lossy')
 const qLimit = ref(clampQLimit(Number(loadPref('quality_limit', 200))))
@@ -769,10 +762,11 @@ async function stopQualityScan() {
   }
 }
 
-function setQMode(v) {
-  if (v === qMode.value) return
+function setReplacementMode(mode) {
+  liveMode.value = mode === 'live'
+  if (liveMode.value || mode === qMode.value) return
   if (qRunning.value) return flash('扫描进行中 —— 先按停止再换范围', true)
-  qMode.value = v
+  qMode.value = mode
 }
 
 function toggleQSelect(e) {

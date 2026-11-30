@@ -250,7 +250,7 @@ const filter = ref('')
 // 列表高度：适配屏幕（用户 2026-10-30 口径「列表增加适配屏幕的高度，超出部分
 // 由该列表滚动」）。视口高的 60% 封顶、至少 240px —— 56 个源全展开会把整页
 // 撑出好几屏，卡片化之后一行 5 列也还有 12 行，仍然需要内部滚动。
-const listMaxHeight = 'max(240px, 60vh)'
+const listMaxHeight = 'max(240px, min(60dvh, 44rem))'
 
 const pageError = ref('')
 

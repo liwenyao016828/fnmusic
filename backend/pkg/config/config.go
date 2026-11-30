@@ -129,8 +129,30 @@ type AppConfig struct {
 	//
 	// 指针是必须的：空串本身就是一个合法取值（= 跟随）。用 string 的话
 	// 「非空才写」的合并规则会让它永远回不到跟随 —— 与 CacheDir 同一个坑。
-	DownloadQualityOverride *string        `json:"download_quality_override,omitempty"`
-	CustomSources           []CustomSource `json:"custom_sources"`
+	DownloadQualityOverride *string `json:"download_quality_override,omitempty"`
+	// ── 下载调度（2026-11-26 用户：「新增下载顺序（调度策略）选项，支持轮询、
+	// 随机、负载均衡三种方式」）──
+	//
+	// 它只决定「每首歌先问哪条渠道」，不改渠道集合、也不改音质判据：
+	// AutoDownloadChannels 仍然是允许集，换源判据仍然只看实际解析出的档位。
+	//
+	//	""/"order"   = 按 AutoDownloadChannels 的顺序（老行为，默认）
+	//	"roundrobin" = 轮询：每首换一条起点，几条渠道均匀分摊
+	//	"random"     = 随机：每首随机挑起点
+	//	"balance"    = 负载均衡：按最近的成败把状态最好的渠道排前面
+	//
+	// 认不出的值一律当 order（宁可退化成老行为，也别把下载钉死）。
+	DownloadStrategy string `json:"download_strategy,omitempty"`
+	// SourceCooldownSeconds 是「某个音源连续取音失败后暂时跳过它」的冷却时长（秒）。
+	//
+	//	0  = 默认 60 秒
+	//	>0 = 按它（上限 1800 秒：再长就等于把这源长期关了，那该去音源管理里关）
+	//	<0 = 关闭冷却，任何源都不跳过
+	//
+	// 冷却的是**单个音源**（wy / tx / kg / kw / mg / lx:xx），不是整条渠道：
+	// 咪咕被限流不该连累其它源（fnmusic-ext 踩过全局熔断 600s 的坑）。
+	SourceCooldownSeconds int           `json:"source_cooldown_seconds,omitempty"`
+	CustomSources         []CustomSource `json:"custom_sources"`
 	// APISources 按服务地址接入的音源，见 APISource
 	APISources []APISource `json:"api_sources,omitempty"`
 	// PreferredPlatforms 主力平台（有序）。默认网易 + QQ ——
@@ -340,6 +362,17 @@ type AppConfig struct {
 	//
 	// nil = 关。读它请走 DailyLLMOn()，别自己判 nil。
 	DailyLLMEnabled *bool `json:"daily_llm_enabled,omitempty"`
+
+	// ── 每日推荐预构建（见 pkg/intercept/daily_prebuild.go）──────────
+	//
+	// 打开后每天在 DailyPrebuildHour 点，把「认识的用户」今天那一份每日推荐
+	// 提前算好，用户白天点开就直接命中缓存（否则要现算十几秒）。
+	//
+	// 缺省**关**：它是替用户提前花上游配额（搜索 / 解析 / 可能还有大模型），
+	// 不该在用户没要求的时候天天打外呼。nil = 关，读它请走 DailyPrebuildOn()。
+	DailyPrebuild *bool `json:"daily_prebuild,omitempty"`
+	// DailyPrebuildHour 预构建的钟点（0–23，本地时区）。0 = 没设过 → 用 5 点。
+	DailyPrebuildHour int `json:"daily_prebuild_hour,omitempty"`
 
 	// ── 服务端洛雪宿主（goal-a5eb2a23 ⑤ 方案 b）────────────────────────
 	// ⚠️ 打开后**第三方音源脚本会跑在服务端** —— 这故意破了原来「后端不执行第三方 JS」
@@ -777,6 +810,27 @@ func (a AppConfig) DailyLLMOn() bool {
 	return a.DailyLLMEnabled != nil && *a.DailyLLMEnabled
 }
 
+// DailyPrebuildOn 报告「每日推荐预构建」开没开（nil = 关）。
+//
+// 与 DailyLLMOn 是两件事：那个管「要不要问大模型」（涉及把收听历史发出去），
+// 这个管「要不要提前算」（只涉及提前打上游搜索/解析）。两个开关互不依赖 ——
+// 没开大模型层也能预构建，反过来也一样。
+func (a AppConfig) DailyPrebuildOn() bool {
+	return a.DailyPrebuild != nil && *a.DailyPrebuild
+}
+
+// DailyPrebuildAt 返回预构建的钟点（0–23）。
+//
+// 0 视为「没设过」→ 用默认的 5 点（界面上只提供 1–23，所以不会把用户显式选的
+// 0 点吞掉）。5 点这个缺省也是刻意的：vCacheTTL 只有 30 分钟，半夜算出来的那一份
+// 到早上就过期了，等于白算。
+func (a AppConfig) DailyPrebuildAt() int {
+	if a.DailyPrebuildHour >= 1 && a.DailyPrebuildHour <= 23 {
+		return a.DailyPrebuildHour
+	}
+	return 5
+}
+
 // LXServerOn 是「服务端洛雪宿主」的总开关。缺省关 —— 它是新能力，且会破掉
 // 「后端不执行第三方 JS」这条边界，必须用户显式打开。
 func (a AppConfig) LXServerOn() bool {
@@ -889,6 +943,54 @@ func QualityModeTarget(base, mode string) string {
 // 用它实际有的那一档。只有「仅下载最高」说不。
 func QualityModeAllowsLower(mode string) bool {
 	return NormalizeQualityMode(mode) != DownloadQualityTopOnly
+}
+
+// ── 下载调度策略 ──────────────────────────────────────────────────────
+
+// 调度策略取值。默认 order（= 老行为：按渠道列表顺序）。
+const (
+	StrategyOrder      = "order"      // 按渠道顺序（默认）
+	StrategyRoundRobin = "roundrobin" // 轮询：每首换一条起点
+	StrategyRandom     = "random"     // 随机：每首随机挑起点
+	StrategyBalance    = "balance"    // 负载均衡：状态最好的渠道排前面
+)
+
+// NormalizeDownloadStrategy 把任意值收敛到四个之一。认不出的一律当 order ——
+// 一个错值不该让下载行为变成不可预期的随机。
+func NormalizeDownloadStrategy(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case StrategyRoundRobin, "rr", "round_robin":
+		return StrategyRoundRobin
+	case StrategyRandom, "rand":
+		return StrategyRandom
+	case StrategyBalance, "balanced", "load_balance":
+		return StrategyBalance
+	default:
+		return StrategyOrder
+	}
+}
+
+// DownloadStrategySetting 返回生效的调度策略（已收敛）。
+func (a AppConfig) DownloadStrategySetting() string {
+	return NormalizeDownloadStrategy(a.DownloadStrategy)
+}
+
+// SourceCooldown 返回生效的音源冷却时长。
+//
+// 第二个返回值是「有没有开」：关掉冷却时返回 0 —— 调用方不必再自己判符号。
+// 上限 1800 秒（30 分钟）：再长等于把这条源长期关了，那应该去音源管理里关。
+func (a AppConfig) SourceCooldown() (time.Duration, bool) {
+	sec := a.SourceCooldownSeconds
+	if sec < 0 {
+		return 0, false
+	}
+	if sec == 0 {
+		sec = 60
+	}
+	if sec > 1800 {
+		sec = 1800
+	}
+	return time.Duration(sec) * time.Second, true
 }
 
 // CacheDirPath 返回生效的缓存目录；空串 = 用程序推导的默认值。
@@ -1144,6 +1246,14 @@ func (cm *ConfigManager) load() {
 			v := NormalizeQualityMode(*c.DownloadQualityOverride)
 			cm.config.DownloadQualityOverride = &v
 		}
+		if s := strings.TrimSpace(c.DownloadStrategy); s != "" {
+			cm.config.DownloadStrategy = NormalizeDownloadStrategy(s)
+		}
+		// 0 = 没写（保留原值）。要「回到默认 60 秒」就写 0 之外的显式值，
+		// 要关闭冷却写负数 —— 这两种意图都能表达，不会卡在旧值上。
+		if c.SourceCooldownSeconds != 0 {
+			cm.config.SourceCooldownSeconds = c.SourceCooldownSeconds
+		}
 		if c.CustomSources != nil {
 			cm.config.CustomSources = c.CustomSources
 		}
@@ -1231,6 +1341,14 @@ func (cm *ConfigManager) load() {
 		if c.DailyLLMEnabled != nil {
 			v := *c.DailyLLMEnabled
 			cm.config.DailyLLMEnabled = &v
+		}
+		// 每日推荐预构建：同样 load / Update 两处都要登记，否则「存进去读不出来」。
+		if c.DailyPrebuild != nil {
+			v := *c.DailyPrebuild
+			cm.config.DailyPrebuild = &v
+		}
+		if c.DailyPrebuildHour != 0 {
+			cm.config.DailyPrebuildHour = c.DailyPrebuildHour
 		}
 		if c.LXServerEnabled != nil {
 			v := *c.LXServerEnabled
@@ -1411,6 +1529,12 @@ func (cm *ConfigManager) Update(c AppConfig) error {
 		v := NormalizeQualityMode(*c.DownloadQualityOverride)
 		cm.config.DownloadQualityOverride = &v
 	}
+	if s := strings.TrimSpace(c.DownloadStrategy); s != "" {
+		cm.config.DownloadStrategy = NormalizeDownloadStrategy(s)
+	}
+	if c.SourceCooldownSeconds != 0 {
+		cm.config.SourceCooldownSeconds = c.SourceCooldownSeconds
+	}
 	if c.CustomSources != nil {
 		cm.config.CustomSources = c.CustomSources
 	}
@@ -1550,6 +1674,14 @@ func (cm *ConfigManager) Update(c AppConfig) error {
 	if c.DailyLLMEnabled != nil {
 		v := *c.DailyLLMEnabled
 		cm.config.DailyLLMEnabled = &v
+	}
+	// 每日推荐预构建：同上，nil = 不动；钟点 0 = 不动。
+	if c.DailyPrebuild != nil {
+		v := *c.DailyPrebuild
+		cm.config.DailyPrebuild = &v
+	}
+	if c.DailyPrebuildHour != 0 {
+		cm.config.DailyPrebuildHour = c.DailyPrebuildHour
 	}
 	if c.LXServerEnabled != nil {
 		v := *c.LXServerEnabled

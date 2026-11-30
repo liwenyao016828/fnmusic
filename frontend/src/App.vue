@@ -1148,6 +1148,7 @@ const SETTINGS_ICONS = {
   files: FileText,
   storage: HardDrive,
   integration: Plug,
+  recommend: Sparkles,
   logs: ScrollText,
   about: Info,
 }

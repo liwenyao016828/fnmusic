@@ -421,7 +421,7 @@
             <button class="ml-auto text-[11px] text-[var(--ys-text-aux)] hover:text-[var(--ys-text)]" @click="clearLyricGaps">清空</button>
           </div>
 
-          <div class="max-h-[420px] overflow-auto overscroll-contain rounded-xl border border-[var(--ys-border)]">
+          <div class="max-h-[min(420px,60dvh)] overflow-auto overscroll-contain rounded-xl border border-[var(--ys-border)]">
             <table class="w-full min-w-[520px] text-[12px]">
               <thead class="sticky top-0 z-10 bg-[var(--ys-bg-soft)] text-[11px] text-[var(--ys-text-aux)]">
                 <tr>
@@ -684,7 +684,7 @@
           </div>
 
           <!-- 清单本体（宽屏表格；窄屏走上面的卡片） -->
-          <div class="hidden max-h-[26rem] overflow-auto rounded-[8px] border border-[var(--ys-border)] bg-white sm:block">
+          <div class="hidden max-h-[min(26rem,60dvh)] overflow-auto rounded-[8px] border border-[var(--ys-border)] bg-white sm:block">
             <table class="w-full min-w-[760px] text-[11px]">
               <thead class="sticky top-0 z-10 bg-[var(--ys-bg-soft)] text-[var(--ys-text-aux)]">
                 <tr>

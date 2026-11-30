@@ -21,6 +21,7 @@ import (
 	"fn-lx-player/pkg/applog"
 	"fn-lx-player/pkg/backenddl"
 	"fn-lx-player/pkg/config"
+	"fn-lx-player/pkg/downloader"
 	"fn-lx-player/pkg/fnos"
 	"fn-lx-player/pkg/intercept"
 	"fn-lx-player/pkg/lxnode"
@@ -236,6 +237,10 @@ func main() {
 			UpgradeSweepInterval:  func() time.Duration { return cfgMgr.Get().UpgradeSweepInterval() },
 			UpgradeSweepBatch:     func() int { return cfgMgr.Get().UpgradeSweepPerRound() },
 			UpgradeIgnoreCooldown: func() bool { return cfgMgr.Get().UpgradeSweepIgnoreCooldownOn() },
+			// 每日推荐预构建（见 pkg/intercept/daily_prebuild.go）。缺省关；
+			// 现取：用户打开后下一轮生效，不用重启。
+			DailyPrebuildEnabled: func() bool { return cfgMgr.Get().DailyPrebuildOn() },
+			DailyPrebuildHour:    func() int { return cfgMgr.Get().DailyPrebuildAt() },
 			// 下载时要不要带歌词 / 内嵌封面（见 pkg/intercept/autodownload.go）。
 			LyricAutoDownload: func() bool { return cfgMgr.Get().LyricAutoDownloadOn() },
 			CoverEmbed:        func() bool { return cfgMgr.Get().CoverEmbedOn() },
@@ -458,6 +463,11 @@ func main() {
 			ic.ReloadUpgradeSweeper,
 			ic.UpgradeSweepNow,
 		)
+		// 每日推荐预构建的设置面（v2.38.0）：保存开关/钟点后让常驻循环重排，
+		// 并把「循环在不在跑」一并汇报给界面。
+		server.SetDailyPrebuild(ic.ReloadDailyPrebuild, ic.DailyPrebuildRunning)
+		// 洛雪取音的按源冷却快照：只读，给排障用（「这批歌为什么取不到音」）。
+		server.SetLxCool(ic.LxCoolSnapshot)
 	}
 
 	// 服务端洛雪宿主（goal-a5eb2a23 ⑤ 方案 b）—— 缺省关。
@@ -564,6 +574,11 @@ func main() {
 	// bq 提到块外：创建在服务监听**之前**（API 要能立刻回答 status），
 	// 但 Start 要等监听就绪后才执行（见下方「先建监听再开跑」）。
 	var bq *backenddl.Queue
+	// 音源健康表（冷却）。放在 bq 之前建：取音计划在第一条任务到来时就要用它。
+	// 冷却时长现取配置（0 = 默认 60 秒，负数 = 关掉冷却），设置页改完立刻生效。
+	health := backenddl.NewSourceHealth(func() (time.Duration, bool) {
+		return cfgMgr.Get().SourceCooldown()
+	})
 	{
 		bcfg := backenddl.FetcherConfig{
 			Pool: pool,
@@ -627,9 +642,20 @@ func main() {
 				c := cfgMgr.Get()
 				return c.DownloadQualitySetting()
 			},
-			Logf: log.Printf,
+			// 下载调度策略（轮询 / 随机 / 负载均衡 / 顺序）。同样是「现取」：
+			// 设置页改完下一首就生效，不用重启。
+			Strategy: func() string {
+				return cfgMgr.Get().DownloadStrategySetting()
+			},
+			Health: health,
+			Logf:   log.Printf,
 		}
 		bq = backenddl.New(*dataDir, backenddl.NewFetcher(bcfg), log.Printf)
+		// 进度回调：下载器边搬字节边报，队列算百分比/速度/剩余。
+		// 放在队列建好之后 —— 回调签名要绑到具体队列实例上。
+		downloader.SetProgressReporter(bq.SetProgress)
+		// 「此刻在打哪条源」：取音计划每次切候选上报一次，正在下载的行显示渠道。
+		backenddl.SetAttemptReporter(bq.SetProgressSource)
 		// ⚠️ Start 必须等 HTTP 已 listen（见下方「先建监听再开跑」）——
 		// 队列取音后要回调本机 /api/download/song 落盘；服务没起来第一批
 		// 恢复任务会全部 connection refused，而失败会写进任务状态。
@@ -728,6 +754,12 @@ func main() {
 	if ic != nil && cfgMgr.Get().UpgradeSweepOn() {
 		ic.StartUpgradeSweeper()
 	}
+	// 每日推荐预构建（v2.38.0，缺省关）。放在 Serve **之后**起：
+	// 它第一件事可能是「启动补做」，要现算一遍今日推荐（搜索 + 解析），
+	// 与补强轮同一个理由 —— 服务没 listen 时打自己的接口会全失败。
+	if ic != nil && cfgMgr.Get().DailyPrebuildOn() {
+		ic.StartDailyPrebuild()
+	}
 
 	serveErr := make(chan error, 1)
 	go func() {
@@ -781,6 +813,8 @@ func main() {
 	if ic != nil {
 		// 先停补强轮：它会在途起 goroutine 打自己的接口，服务已经开始收尾时别再加活。
 		ic.CloseUpgradeSweeper()
+		// 预构建循环同理（它可能正在算一份每日推荐）。
+		ic.CloseDailyPrebuild()
 		ic.CloseTee()
 	}
 

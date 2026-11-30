@@ -108,6 +108,16 @@ type Item struct {
 	// Tries 是「这条被真正尝试过几次」，用来给 UI 区分「刚失败」与「一直失败」。
 	Tries int `json:"tries"`
 
+	// QueuePos 是这条任务在**执行顺序**上的排位（1 = 下一个要被领走的）。
+	// 只在 pending 上有值，由 List() 现算，不落盘。
+	//
+	// 为什么要它：界面上要「正在下载的排最前、下一首待下载紧随其后、其余按顺序」，
+	// 而队列本身是按 AddedAt 倒序回给前端的（历史上「新的在最上方」）。少了这个
+	// 字段，前端只能猜「哪条是下一个」，猜错就会在界面上写错顺序。
+	QueuePos int `json:"queue_pos,omitempty"`
+	// Progress 是「此刻下到哪了」，只在 downloading 上有值，由 List() 现算。
+	Progress *ProgressInfo `json:"progress,omitempty"`
+
 	AddedAt   int64 `json:"added_at"`
 	UpdatedAt int64 `json:"updated_at"`
 }
@@ -120,6 +130,16 @@ type Result struct {
 	SourceDetail string
 	Size         int64
 }
+
+// attemptReporter 由 main 注入（队列实例的 SetProgressSource）：取音计划每切到一条
+// 候选，就把「这条任务此刻在打哪条源」记下来 —— 正在下载的行因此能显示渠道。
+//
+// 做成包级变量而不是塞进 FetcherConfig：Fetcher 在队列之前构造（要拿队列实例就得
+// 先有队列），这里只是「顺手记事」，晚绑定反而让 main 的组装顺序保持原样。
+var attemptReporter func(id, source string)
+
+// SetAttemptReporter 注入「当前尝试源」上报器。传 nil 即关闭（默认就是关的）。
+func SetAttemptReporter(fn func(id, source string)) { attemptReporter = fn }
 
 // Fetcher 是「取音 + 落盘」的能力，由 main.go 注入。
 //
@@ -141,6 +161,33 @@ type Submitted struct {
 type Skipped struct {
 	ClientID string `json:"client_id"`
 	Reason   string `json:"reason"`
+}
+
+// ProgressInfo 是「这条任务此刻下到哪了」（见 Queue.SetProgress）。
+//
+// 只在内存里，不落盘：重启后那条会被重排成 pending，旧的进度没有意义。
+type ProgressInfo struct {
+	Done    int64 `json:"done"`
+	Total   int64 `json:"total,omitempty"`
+	Percent int   `json:"percent,omitempty"`
+	// SpeedBps 是「字节/秒」。用滑动平均而不是瞬时值：CDN 的写入本来就是一阵一阵的，
+	// 瞬时速度会让界面上的预计时间疯狂跳。
+	SpeedBps int64 `json:"speed_bps,omitempty"`
+	// EtaSec 是「还剩多少秒」。0 = 算不出来（对端没给长度，或速度还没稳定）。
+	EtaSec int `json:"eta_sec,omitempty"`
+	// Source 是「这一刻正在打哪条源」（原生 wy/tx/kg/kw、洛雪 lx:xxx、外挂池 mg/bi…）。
+	// 取音计划每切一条候选就更新一次 —— 用户要看到的不只是「在下」，而是
+	// 「正在从哪儿下」：卡在某个被限流的源上时，这一格就是最直接的证据。
+	Source string `json:"source,omitempty"`
+}
+
+type progressSample struct {
+	done   int64
+	total  int64
+	speed  int64
+	source string
+	at     time.Time
+	lastAt time.Time
 }
 
 // Stats 给界面显示队列概况。paused 是整队暂停位（见 Queue.Paused）。
@@ -211,6 +258,11 @@ type Queue struct {
 
 	// now 可替换，单测里用来钉住时间。
 	now func() int64
+
+	// prog 是「正在下载的那条下到哪了」，键是任务 id（= 传给下载器的 progress_key）。
+	// 单独一把锁：进度每 200ms 就来一次，不该和队列状态抢同一把锁。
+	progMu sync.Mutex
+	prog   map[string]*progressSample
 }
 
 // limitTerminal 是「历史记录」的上限。
@@ -241,6 +293,7 @@ func New(dataDir string, fetch Fetcher, logf func(string, ...any)) *Queue {
 		fetch:    fetch,
 		logf:     logf,
 		inflight: map[string]context.CancelFunc{},
+		prog:     map[string]*progressSample{},
 		wake:     make(chan struct{}, 1),
 		stop:     make(chan struct{}),
 		done:     make(chan struct{}),
@@ -455,6 +508,9 @@ func (q *Queue) claimNext() (Item, bool) {
 func (q *Queue) runOne(it Item) {
 	ctx, cancel := context.WithTimeout(q.runCtx, 5*time.Minute)
 	defer cancel()
+	// 这条不管怎么结束（成功/失败/被停/进程关闭），进度都不该留在内存里：
+	// 留着会让「已完成」的行还挂着一个百分比。
+	defer q.clearProgress(it.ID)
 	// 计时用于结果日志：失败时「试了 5 秒就放弃」和「卡满 5 分钟超时」是两种
 	// 完全不同的病（前者多为无渠道/无直链，后者是上游不响应）。
 	startedAt := time.Now()
@@ -1102,11 +1158,108 @@ func (q *Queue) Wait(ctx context.Context, id string) (Item, bool) {
 }
 
 // List 返回队列快照（**最新加入的在前**）：界面第一眼看到的是刚提交的那批。
+// SetProgress 记录「这条任务下到哪了」。由下载器的进度回调驱动（见
+// downloader.SetProgressReporter），key 就是任务 id。
+//
+// 速度用滑动平均：CDN 的写入是一阵一阵的，瞬时速度会让「预计剩余」疯狂跳。
+func (q *Queue) SetProgress(key string, done, total int64) {
+	if key == "" {
+		return
+	}
+	q.progMu.Lock()
+	defer q.progMu.Unlock()
+	if q.prog == nil {
+		q.prog = map[string]*progressSample{}
+	}
+	now := time.Now()
+	s := q.prog[key]
+	if s == nil {
+		q.prog[key] = &progressSample{done: done, total: total, at: now, lastAt: now}
+		return
+	}
+	if dt := now.Sub(s.lastAt); dt >= 300*time.Millisecond && done >= s.done {
+		inst := int64(float64(done-s.done) / dt.Seconds())
+		if s.speed == 0 {
+			s.speed = inst
+		} else {
+			// 0.6 新 / 0.4 旧：既跟得上速度变化，又不会被单次抖动带跑。
+			s.speed = int64(0.6*float64(inst) + 0.4*float64(s.speed))
+		}
+		s.done = done
+		s.lastAt = now
+	}
+	s.total = total
+	s.at = now
+}
+
+// SetProgressSource 记下「这条任务此刻在打哪条源」（由取音计划在每次切候选时上报）。
+// 单独一个方法而不是塞进 SetProgress：切源时还没有字节进度，两条信息各自独立。
+func (q *Queue) SetProgressSource(key, source string) {
+	if key == "" || source == "" {
+		return
+	}
+	q.progMu.Lock()
+	defer q.progMu.Unlock()
+	if q.prog == nil {
+		q.prog = map[string]*progressSample{}
+	}
+	s := q.prog[key]
+	if s == nil {
+		now := time.Now()
+		q.prog[key] = &progressSample{source: source, at: now, lastAt: now}
+		return
+	}
+	s.source = source
+}
+
+// clearProgress 在一条任务结束时清掉它的进度（失败/成功/停止都一样）。
+func (q *Queue) clearProgress(key string) {
+	q.progMu.Lock()
+	delete(q.prog, key)
+	q.progMu.Unlock()
+}
+
+// progressOf 取某条任务的进度快照。
+func (q *Queue) progressOf(key string) (ProgressInfo, bool) {
+	q.progMu.Lock()
+	defer q.progMu.Unlock()
+	s := q.prog[key]
+	if s == nil {
+		return ProgressInfo{}, false
+	}
+	info := ProgressInfo{Done: s.done, Total: s.total, SpeedBps: s.speed, Source: s.source}
+	if s.total > 0 {
+		info.Percent = int(float64(s.done) / float64(s.total) * 100)
+		if info.Percent > 100 {
+			info.Percent = 100
+		}
+	}
+	if s.total > 0 && s.speed > 0 && s.total > s.done {
+		info.EtaSec = int((s.total - s.done) / s.speed)
+	}
+	return info, true
+}
+
 func (q *Queue) List() []Item {
 	q.mu.Lock()
 	out := make([]Item, len(q.items))
 	copy(out, q.items)
 	q.mu.Unlock()
+	// 执行顺序：pending 按队列内部顺序（claimNext 就是从头扫）编号，
+	// 1 = 下一个会被领走的那条。
+	pos := 0
+	for i := range out {
+		if out[i].Status == StatusPending {
+			pos++
+			out[i].QueuePos = pos
+		}
+		if out[i].Status == StatusDownloading {
+			if pi, ok := q.progressOf(out[i].ID); ok {
+				p := pi
+				out[i].Progress = &p
+			}
+		}
+	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].AddedAt != out[j].AddedAt {
 			return out[i].AddedAt > out[j].AddedAt

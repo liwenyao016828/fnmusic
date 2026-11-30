@@ -392,8 +392,15 @@ const searchQuery = ref('')
 const searchOpen = ref(false)
 
 // 列表只为真实存在的固定播放条留白；搜索副岛展开时播放条不占位。
+//
+// 2026-11-26：没有播放条时不能写 `0px` —— 手机端底部标签栏是 fixed 盖在内容上的
+// （--dock-h = 56px + 安全区），写 0 会让页面最后一行/分页条钻到标签栏下面，
+// 看起来就是「看不到页面底部」。没有播放条时至少要让出标签栏那一截。
 watch([hasPlayerBar, searchOpen], ([visible, searching]) => {
-  document.documentElement.style.setProperty('--pb-clear', visible && !searching ? 'var(--pb-clear-on)' : '0px')
+  document.documentElement.style.setProperty(
+    '--pb-clear',
+    visible && !searching ? 'var(--pb-clear-on)' : 'var(--dock-h)'
+  )
 }, { immediate: true })
 onUnmounted(() => document.documentElement.style.removeProperty('--pb-clear'))
 

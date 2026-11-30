@@ -8,10 +8,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
 
+	"fn-lx-player/pkg/applog"
 	"fn-lx-player/pkg/audioext"
 	"fn-lx-player/pkg/config"
 	"fn-lx-player/pkg/online"
@@ -73,8 +75,7 @@ func (i *Interceptor) unmarkDownloading(fake string) {
 // 下两遍**。本地多核机器上几乎撞不到，GitHub 的 2 核 runner 上一撞一个准
 // （`TestAutoDownloadDedupesConcurrentTriggers` 就是这么红的）。
 //
-// 返回 (true, zero) = 轮到你去下；返回 (false, item) = 不用下，`item` 是当前登记
-// 的那条（没有则为零值，供调用方判断要不要提示）。
+// 返回是否取得下载名额、当前登记（如有），以及未取得名额时的原因。
 //
 // 判据与顺序（与改动前逐条一致，只是搬进了锁里）：
 //  1. 已登记 + 不该重下 → 不下；
@@ -84,14 +85,14 @@ func (i *Interceptor) unmarkDownloading(fake string) {
 //
 // 第 3 条里 `i.downloaded == nil` 以前是在锁外最先判的，这里挪进锁内 —— 它不依赖
 // 共享状态，挪进来只是让「判断 + 占位」完整地待在同一段临界区里。
-func (i *Interceptor) beginDownload(fake string) (bool, online.DownloadedItem) {
+func (i *Interceptor) beginDownload(fake string) (bool, online.DownloadedItem, string) {
 	i.dlMu.Lock()
 	defer i.dlMu.Unlock()
 	if i.dlSet == nil {
 		i.dlSet = map[string]bool{}
 	}
 	if i.dlSet[fake] {
-		return false, online.DownloadedItem{}
+		return false, online.DownloadedItem{}, "同一首歌正在下载"
 	}
 
 	var cur online.DownloadedItem
@@ -103,7 +104,7 @@ func (i *Interceptor) beginDownload(fake string) (bool, online.DownloadedItem) {
 		// 已经在本地了 —— 但如果本地那份是**有损**、而这次能拿无损，允许重下一次
 		// 把它换掉（见 shouldRetryUpgrade）。
 		if !i.shouldRetryUpgrade(cur) {
-			return false, cur
+			return false, cur, "已有本地下载登记，本次不满足重下条件"
 		}
 		now := time.Now()
 		cur.UpgradeTried = true
@@ -117,10 +118,10 @@ func (i *Interceptor) beginDownload(fake string) (bool, online.DownloadedItem) {
 		}
 	}
 	if i.downloaded == nil || i.localAPI == "" {
-		return false, cur
+		return false, cur, "下载接口或本地登记未就绪"
 	}
 	i.dlSet[fake] = true
-	return true, cur
+	return true, cur, ""
 }
 
 // 自动下载的触发来源。真身在 pkg/online（它们是记录表 schema 的一部分，
@@ -154,6 +155,9 @@ func (i *Interceptor) autoDownload(fake string, t online.Track, trigger string) 
 			return
 		}
 	} else if !i.favAutoDownloadOn() {
+		if trigger == TriggerFavorite {
+			i.logf("[INTERCEPT] 收藏未发起下载 guid=%q：收藏自动下载开关未开启", fake)
+		}
 		return
 	}
 	// 判断与占位是**一次**原子操作（见 beginDownload 的注释）：分开做的版本在
@@ -161,8 +165,11 @@ func (i *Interceptor) autoDownload(fake string, t online.Track, trigger string) 
 	//
 	// `scheduled` 是升级账本的快照 —— goroutine 里落盘之后要把它带回新记录，
 	// 见下面「账本要跟着新记录走」。
-	claimed, scheduled := i.beginDownload(fake)
+	claimed, scheduled, skipReason := i.beginDownload(fake)
 	if !claimed {
+		if trigger == TriggerFavorite {
+			i.logf("[INTERCEPT] 收藏未发起下载 guid=%q：%s", fake, skipReason)
+		}
 		return
 	}
 
@@ -173,14 +180,17 @@ func (i *Interceptor) autoDownload(fake string, t online.Track, trigger string) 
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
 
+		started := time.Now()
+		i.logf("[INTERCEPT] %s 已发起自动下载 guid=%q 歌名=%q，正在解析音源", triggerLabel(trigger), fake, t.Title)
 		item, err := i.downloadToLibrary(ctx, fake, t)
 		if err != nil {
-			i.logf("[INTERCEPT] %s 自动下载失败 %s（%s）— %s：%v",
-				triggerLabel(trigger), fake, t.Platform, t.Title, err)
+			reason := autoDownloadErrorText(err)
+			i.logf("[INTERCEPT] %s 自动下载失败：guid=%q 歌名=%q 耗时=%s：%q",
+				triggerLabel(trigger), fake, t.Title, time.Since(started).Round(time.Millisecond), reason)
 			i.recordAutoDownload(online.AutoLogEntry{
 				Trigger: trigger, GUID: fake,
 				Title: t.Title, Artist: t.Artist(),
-				OK: false, Error: err.Error(),
+				OK: false, Error: reason,
 			})
 			// 补强失败也进「替换音质」的记录表（用户 2026-10-23：
 			// 「自动下载记录触发列出现音质补强，替换音质页面怎么没有同步的记录」）。
@@ -213,7 +223,8 @@ func (i *Interceptor) autoDownload(fake string, t online.Track, trigger string) 
 			item.UpgradeNext = scheduled.UpgradeNext
 		}
 		if err := i.downloaded.Put(item); err != nil {
-			i.logf("[INTERCEPT] 已下载但登记失败 %s（%s）：%v", fake, item.Path, err)
+			i.logf("[INTERCEPT] %s 文件已落盘但登记失败 guid=%q 路径=%q：%q",
+				triggerLabel(trigger), fake, item.Path, autoDownloadErrorText(err))
 			i.recordAutoDownload(online.AutoLogEntry{
 				Trigger: trigger, GUID: fake,
 				Title: t.Title, Artist: t.Artist(),
@@ -222,8 +233,8 @@ func (i *Interceptor) autoDownload(fake string, t online.Track, trigger string) 
 			})
 			return
 		}
-		i.logf("[INTERCEPT] %s 自动下载完成并已绑定本地 %q — %s → %s",
-			triggerLabel(trigger), t.Title, t.Artist(), item.Path)
+		i.logf("[INTERCEPT] %s 自动下载完成并已绑定本地 guid=%q 歌名=%q 音源=%q 音质=%q 路径=%q 耗时=%s",
+			triggerLabel(trigger), fake, t.Title, item.Source, item.Quality, item.Path, time.Since(started).Round(time.Millisecond))
 		i.recordAutoDownload(online.AutoLogEntry{
 			Trigger: trigger, GUID: fake,
 			Title: t.Title, Artist: t.Artist(),
@@ -266,6 +277,17 @@ func triggerLabel(trigger string) string {
 		return "音质补强"
 	}
 	return "自动"
+}
+
+var autoDownloadErrorURL = regexp.MustCompile(`(?i)(https?:)?//[^\s"'<>]+`)
+
+func autoDownloadErrorText(err error) string {
+	msg := autoDownloadErrorURL.ReplaceAllStringFunc(err.Error(), applog.HostOf)
+	var de *downloadError
+	if errors.As(err, &de) && de.status >= 400 {
+		return fmt.Sprintf("HTTP %d：%s", de.status, msg)
+	}
+	return msg
 }
 
 // recordAutoDownload 往外推一条自动下载记录。注入口没接上就静默跳过 ——
@@ -958,18 +980,20 @@ func (i *Interceptor) downloadToLibrary(ctx context.Context, fake string, t onli
 	tiers := i.downloadTiers()
 	tries := i.collectDownloadAttempts(ctx, t, tiers)
 	if len(tries) == 0 {
+		i.logf("[INTERCEPT] 自动下载未取得可用直链 guid=%q", fake)
 		return online.DownloadedItem{}, online.ErrNotPlayable
 	}
 
 	var lastErr error
 	for n, a := range tries {
+		i.logf("[INTERCEPT] 自动下载尝试 guid=%q 第 %d/%d 条 渠道=%q 音源=%q 曲目ID=%q 音质=%q",
+			fake, n+1, len(tries), a.Channel, a.Cand.Platform, a.Cand.PlatformID, a.Tier())
 		item, err := i.postDownload(ctx, fake, t, a.Cand, a.Res.URL, a.Tier(), "")
 		if err != nil {
 			lastErr = err
-			// 只有多条可试时才刷日志 —— 单条失败上层会把错误报给用户，这里再打一条只是噪音。
-			if len(tries) > 1 {
-				i.logf("[INTERCEPT] 第 %d/%d 条下不来（%s 渠道 %s/%s · %s），换下一条：%v",
-					n+1, len(tries), a.Channel, a.Cand.Platform, a.Cand.PlatformID, a.Tier(), err)
+			if n+1 < len(tries) {
+				i.logf("[INTERCEPT] 自动下载尝试失败 guid=%q 第 %d/%d 条 渠道=%q 音源=%q，尝试下一条：%q",
+					fake, n+1, len(tries), a.Channel, a.Cand.Platform, autoDownloadErrorText(err))
 			}
 			continue
 		}

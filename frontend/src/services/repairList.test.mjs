@@ -224,18 +224,12 @@ test('titleMatchScore：同名最高，其次开头一致，其次包含，不�
   assert.equal(titleMatchScore('Hello, World!', 'hello world'), 100)
 })
 
-test('versionLabel：歌名对得上才打标签，歌手与原文件一致算原唱', () => {
-  // 同名 + 歌手一致 → 原唱
-  assert.equal(versionLabel('夜曲', '周杰伦', '夜曲', '周杰伦'), '原唱')
-  // 同名 + 歌手不同 → 翻唱
-  assert.equal(versionLabel('夜曲', '某翻唱歌手', '夜曲', '周杰伦'), '翻唱')
-  // 歌手拼接（「周杰伦/某某」）也算同一个人
-  assert.equal(versionLabel('夜曲', '周杰伦/某某', '夜曲', '周杰伦'), '原唱')
-  // 歌名都不沾边 → 不打标签（不能把别的歌标成翻唱）
-  assert.equal(versionLabel('七里香', '周杰伦', '夜曲', '周杰伦'), '')
-  // 没有原歌手信息时只能靠歌名里自带的「翻唱」字样
-  assert.equal(versionLabel('夜曲（翻唱版）', '某人', '夜曲', ''), '翻唱')
-  assert.equal(versionLabel('夜曲', '某人', '夜曲', ''), '')
+test('versionLabel：只认平台曲目证据，同名或标题自称不算', () => {
+  assert.equal(versionLabel({ name: '夜曲', version_type: 'original', original_artist: '歌手甲' }, '夜曲'), '原唱')
+  assert.equal(versionLabel({ name: '夜曲', version_type: 'cover' }, '夜曲'), '翻唱')
+  assert.equal(versionLabel({ name: '七里香', version_type: 'cover' }, '夜曲'), '')
+  assert.equal(versionLabel({ name: '夜曲（原唱）', singer: '歌手乙' }, '夜曲'), '')
+  assert.equal(versionLabel({ name: '夜曲', version_type: 'original' }, '夜曲'), '')
 })
 
 test('candidateRows：匹配度 → 原唱 → 音质 → 时长，四层依次生效', () => {
@@ -243,17 +237,16 @@ test('candidateRows：匹配度 → 原唱 → 音质 → 时长，四层依次�
     // 别的歌（不沾边），音质最高也要垫底
     { source: 'wy', songmid: 'other', name: '七里香', singer: '周杰伦', quality: 'flac24bit', duration: 299 },
     // 同名但翻唱
-    { source: 'kg', songmid: 'cover', name: '夜曲', singer: '某翻唱歌手', quality: 'flac', duration: 226 },
-    // 同名 + 原唱 + 低音质
-    { source: 'tx', songmid: 'orig', name: '夜曲', singer: '周杰伦', quality: '128k', duration: 226 },
-    // 同名 + 原唱 + 高音质（Live 版）
-    { source: 'wy', songmid: 'live', name: '夜曲 (Live)', singer: '周杰伦', quality: 'flac', duration: 228 },
-  ], 226, { keyword: '夜曲', artist: '周杰伦' })
-  // 同一首歌的三条都在「别的歌」前面；同为原唱时音质高的在前
-  assert.deepEqual(rows.map((r) => r.platformId), ['live', 'orig', 'cover', 'other'])
+    { source: 'wy', songmid: 'cover', name: '夜曲', singer: '本地文件歌手', version_type: 'cover', original_artist: '歌手甲', quality: 'flac', duration: 226 },
+    { source: 'wy', songmid: 'orig', name: '夜曲', singer: '歌手甲', version_type: 'original', original_artist: '歌手甲', quality: '128k', duration: 226 },
+    { source: 'kg', songmid: 'unknown', name: '夜曲', singer: '本地文件歌手', quality: 'flac', duration: 228 },
+  ], 226, { keyword: '夜曲', artist: '本地文件歌手' })
+  assert.deepEqual(rows.map((r) => r.platformId), ['orig', 'cover', 'unknown', 'other'])
   assert.equal(rows[0].version, '原唱')
-  assert.equal(rows[2].version, '翻唱')
-  assert.equal(rows[3].version, '') // 别的歌不打标签
+  assert.equal(rows[1].version, '翻唱')
+  assert.equal(rows[1].originalArtist, '歌手甲')
+  assert.equal(rows[2].version, '')
+  assert.equal(rows[3].version, '')
 })
 
 test('candidateRows：不传 keyword 时退回老口径（音质 → 时长）', () => {

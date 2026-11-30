@@ -106,7 +106,7 @@
             class="ys-ai-glass flex h-full w-full min-h-0 flex-col overflow-hidden rounded-[var(--ys-radius-overlay)] border border-white/50 shadow-[0_24px_80px_-20px_rgba(15,23,42,0.40)]"
           >
           <!-- 顶部标题栏 -->
-          <div class="ys-ai-layer relative px-7 pb-5 pt-6 border-b border-[var(--ys-border)] flex items-center justify-between shrink-0">
+          <div class="ys-ai-layer relative px-3 sm:px-7 pb-3 sm:pb-5 pt-3 sm:pt-6 border-b border-[var(--ys-border)] flex items-center justify-between shrink-0">
             <div class="flex items-center gap-2.5 min-w-0">
               <!-- Apple Intelligence 风格的彩色光球图标（conic 渐变球 + 白色高光），
                    与面板边缘那圈流光环同一套色序 -->
@@ -123,8 +123,9 @@
             <div class="flex items-center gap-1 shrink-0">
               <button
                 @click="toggleSessions"
+                aria-label="会话记录"
                 :class="[
-                  'p-1.5 rounded-xl transition-colors',
+                  'min-w-10 min-h-10 p-2 rounded-xl transition-colors',
                   showSessions ? 'text-emerald-600 bg-emerald-50' : 'text-gray-500 hover:text-emerald-600 hover:bg-emerald-50'
                 ]"
                 title="会话记录"
@@ -133,15 +134,18 @@
               </button>
               <button
                 @click="createSession"
-                class="p-1.5 rounded-xl text-gray-500 hover:text-emerald-600 hover:bg-emerald-50 transition-colors"
+                aria-label="新建会话"
+                :disabled="streaming"
+                class="min-w-10 min-h-10 p-2 rounded-xl text-gray-500 hover:text-emerald-600 hover:bg-emerald-50 disabled:opacity-40 transition-colors"
                 title="新建会话"
               >
                 <Plus class="w-4 h-4" />
               </button>
               <button
                 @click="toggleSettings"
+                aria-label="助手设置"
                 :class="[
-                  'p-1.5 rounded-xl transition-colors',
+                  'min-w-10 min-h-10 p-2 rounded-xl transition-colors',
                   showSettings ? 'text-emerald-600 bg-emerald-50' : 'text-gray-500 hover:text-emerald-600 hover:bg-emerald-50'
                 ]"
                 title="助手设置"
@@ -150,7 +154,8 @@
               </button>
               <button
                 @click="close"
-                class="p-1.5 rounded-xl text-gray-500 hover:text-gray-600 hover:bg-[var(--ys-surface-hover)] transition-colors"
+                aria-label="关闭 AI 助手"
+                class="min-w-10 min-h-10 p-2 rounded-xl text-gray-500 hover:text-gray-600 hover:bg-[var(--ys-surface-hover)] transition-colors"
                 title="关闭"
               >
                 <X class="w-4 h-4" />
@@ -312,15 +317,18 @@
                   </div>
                   <button
                     @click="updateSettings({ enabled: !settings.enabled })"
+                    role="switch"
+                    :aria-checked="settings.enabled"
+                    aria-label="启用助手"
                     :class="[
-                      'relative w-11 h-6 rounded-full transition-colors shrink-0',
+                      'relative inline-flex w-11 h-6 rounded-full transition-colors shrink-0 p-0 border-0 box-border',
                       settings.enabled ? 'bg-emerald-600' : 'bg-[var(--ys-line-control)]'
                     ]"
                   >
                     <span
                       :class="[
-                        'absolute top-0.5 w-5 h-5 rounded-full bg-white shadow-sm transition-transform',
-                        settings.enabled ? 'translate-x-[1.4rem]' : 'translate-x-0.5'
+                        'absolute left-0.5 top-0.5 w-5 h-5 rounded-full bg-white shadow-sm transition-transform',
+                        settings.enabled ? 'translate-x-5' : 'translate-x-0'
                       ]"
                     ></span>
                   </button>
@@ -328,17 +336,23 @@
 
                 <!-- 能力开关 -->
                 <div class="px-5 py-3">
-                  <label class="text-[11px] font-semibold text-gray-500 uppercase tracking-wide">能力开关</label>
-                  <p class="text-[10px] text-gray-500 mt-0.5 mb-2">关闭的能力模型不会调用（写入类操作仍需确认）</p>
+                  <label class="text-[11px] font-semibold text-gray-500 uppercase tracking-wide">技能与能力</label>
+                  <p class="text-[10px] text-gray-500 mt-0.5 mb-2">按需启用助手可调用的能力；关闭后模型不可调用。写入操作仍按上方模式确认。</p>
                   <div class="space-y-1.5">
                     <div
                       v-for="cap in capabilities"
                       :key="cap.name"
                       @click="toggleCapability(cap.name)"
-                      class="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-white/70 border border-[var(--ys-border)] cursor-pointer hover:bg-[var(--ys-surface-sunken)] transition-colors"
+                      role="switch"
+                      tabindex="0"
+                      @keydown.enter.prevent="toggleCapability(cap.name)"
+                      @keydown.space.prevent="toggleCapability(cap.name)"
+                      :aria-checked="!settings.disabled[cap.name]"
+                      :aria-label="`${cap.summary || cap.name}：${settings.disabled[cap.name] ? '已关闭' : '已开启'}`"
+                      class="flex min-h-11 items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-white/70 border border-[var(--ys-border)] cursor-pointer hover:bg-[var(--ys-surface-sunken)] active:bg-[var(--ys-surface-sunken)] transition-colors"
                     >
                       <div class="min-w-0">
-                        <div class="text-xs font-medium text-gray-700 truncate">{{ cap.summary || cap.name }}</div>
+                        <div class="text-xs font-medium text-gray-700 break-words">{{ cap.summary || cap.name }}</div>
                         <div class="text-[10px] text-gray-500 truncate font-mono">{{ cap.name }}</div>
                       </div>
                       <!-- 注意：读的是 settings.disabled（之前这里读了个不存在的 disabled，整个子树直接渲染报错） -->
@@ -350,8 +364,8 @@
                       >
                         <span
                           :class="[
-                            'absolute top-0.5 w-4 h-4 rounded-full bg-white shadow-sm transition-transform',
-                            settings.disabled[cap.name] ? 'translate-x-[1rem]' : 'translate-x-0.5'
+                            'absolute left-0.5 top-0.5 w-4 h-4 rounded-full bg-white shadow-sm transition-transform',
+                            settings.disabled[cap.name] ? 'translate-x-0' : 'translate-x-4'
                           ]"
                         ></span>
                       </span>
@@ -360,8 +374,9 @@
                 </div>
 
                 <!-- 保存失败提示（之前静默吞掉，点了像没反应） -->
-                <p v-if="saveError" class="px-5 pb-3 text-[10px] text-red-500">{{ saveError }}</p>
-                <p v-else-if="saveOk" class="px-5 pb-3 text-[10px] text-emerald-600">{{ saveOk }}</p>
+                <p v-if="saveError" role="alert" class="px-5 pb-3 text-[10px] text-red-500">{{ saveError }}</p>
+                <p v-else-if="saving" role="status" class="px-5 pb-3 text-[10px] text-gray-500">正在保存…</p>
+                <p v-else-if="saveOk" role="status" class="px-5 pb-3 text-[10px] text-emerald-600">{{ saveOk }}</p>
               </div>
             </div>
           </Transition>
@@ -370,9 +385,9 @@
           <!-- 消息区：flex-1 + min-h-0 吃掉标题栏与输入区之间的全部剩余高度。
                min-h-0 是必须的——flex 项目默认 min-height:auto，内容一多就会把
                输入区顶出弹窗（键盘弹出时尤其明显）。 -->
-          <div ref="msgContainer" class="ys-ai-layer flex-1 min-h-0 overflow-y-auto overscroll-contain px-7 py-5 space-y-4">
+          <div ref="msgContainer" class="ys-ai-layer flex-1 min-h-0 overflow-y-auto overscroll-contain px-3 sm:px-7 py-3 sm:py-5 space-y-4">
             <!-- 空状态 -->
-            <div v-if="messages.length === 0" class="flex flex-col items-center justify-center h-full text-center gap-4">
+            <div v-if="messages.length === 0" class="flex min-h-full flex-col items-center justify-center text-center gap-3 sm:gap-4">
               <div class="w-16 h-16 rounded-2xl bg-gradient-to-br from-emerald-50 to-emerald-50 flex items-center justify-center shadow-sm">
                 <Sparkles class="w-8 h-8 text-emerald-600" />
               </div>
@@ -384,12 +399,20 @@
                 </p>
               </div>
               <div class="flex w-full max-w-md flex-col items-center gap-2">
+                <button
+                  v-if="capabilities.some(cap => cap.name === 'download_diagnostics') && !settings.disabled.download_diagnostics"
+                  type="button"
+                  :disabled="!settings.enabled || streaming"
+                  @click="inputText = '帮我诊断后台下载：队列是否暂停、哪些音源在冷却？'; inputRef?.focus()"
+                  class="min-h-11 rounded-xl border border-emerald-200 bg-emerald-50 px-3 text-xs font-medium text-emerald-800 disabled:opacity-50"
+                >后台下载诊断 · 填入提问</button>
                 <div class="flex flex-wrap gap-2 justify-center max-w-full">
                   <button
                     v-for="q in suggestions"
                     :key="q"
                     @click="sendMessage(q)"
-                    class="px-3 py-1.5 rounded-full text-xs font-medium bg-white/80 backdrop-blur border border-[var(--ys-line-control)] text-gray-600 hover:border-emerald-200 hover:text-emerald-600 transition-colors"
+                    :disabled="!settings.enabled || streaming"
+                    class="min-h-11 disabled:opacity-50 px-3 py-1.5 rounded-full text-xs font-medium bg-white/80 backdrop-blur border border-[var(--ys-line-control)] text-gray-600 hover:border-emerald-200 hover:text-emerald-600 transition-colors"
                   >
                     {{ q }}
                   </button>
@@ -502,21 +525,21 @@
           </div>
 
           <!-- 输入区 -->
-          <div class="ys-ai-layer relative px-7 pb-5 pt-4 border-t border-[var(--ys-border)] shrink-0">
+          <div class="ys-ai-layer relative px-3 sm:px-7 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:pb-5 pt-3 sm:pt-4 border-t border-[var(--ys-border)] shrink-0">
             <div class="flex gap-2 items-end">
               <textarea
                 ref="inputRef"
                 v-model="inputText"
-                @keydown.enter.exact.prevent="sendMessage()"
+                @keydown.enter.exact="submitOnEnter"
                 placeholder="输入消息…（Enter 发送）"
                 enterkeyhint="send"
                 rows="1"
-                class="flex-1 resize-none px-3 py-2 rounded-xl border border-[var(--ys-line-control)] text-sm focus:outline-none focus:border-emerald-200 focus:ring-2 focus:ring-emerald-50 transition-colors max-h-32"
+                class="flex-1 min-w-0 resize-none px-3 py-2.5 rounded-xl border border-[var(--ys-line-control)] text-sm focus:outline-none focus:border-emerald-200 focus:ring-2 focus:ring-emerald-50 transition-colors max-h-32"
               ></textarea>
               <button
                 @click="sendMessage()"
                 :disabled="!inputText.trim() || streaming || !settings.enabled"
-                class="px-4 py-2 rounded-xl bg-emerald-600 text-white text-sm font-medium disabled:opacity-40 disabled:cursor-not-allowed hover:bg-emerald-700 transition-colors shrink-0"
+                class="min-h-11 px-4 py-2.5 rounded-xl bg-emerald-600 text-white text-sm font-medium disabled:opacity-40 disabled:cursor-not-allowed hover:bg-emerald-700 transition-colors shrink-0"
               >
                 发送
               </button>
@@ -660,7 +683,10 @@ const models = ref([])
 const modelError = ref('')
 const modelSaveMsg = ref('')
 const saveError = ref('')
-const saving = ref(false)  // 设置保存互斥，防连点错乱
+const saving = ref(false)  // 设置保存队列状态
+let settingsRevision = 0
+let settingsNoticeTimer
+let pendingSettings = null  // 合并保存中的连续操作，确保最后一次选择落盘
 const saveOk = ref('')     // 「已保存」短提示，让用户确认这一下真的生效了
 
 // 会话（后端已落盘，重启不丢）
@@ -775,8 +801,11 @@ function reshuffleSuggestions() {
 // ── 数据加载 ──
 // client.js 已把 {code, xxx} 信封拆好，这里拿到什么用什么，不再 res.data || res。
 async function loadSettings() {
+  if (saving.value) return
+  const revision = settingsRevision
   try {
     const s = await AssistantAPI.getSettings()
+    if (revision !== settingsRevision || saving.value) return
     if (!s) throw new Error('设置接口没有返回内容')
     settings.enabled = s.enabled ?? true
     settings.mode = s.mode || 'confirm_writes'
@@ -784,6 +813,7 @@ async function loadSettings() {
   } catch (e) {
     // 读不到就用默认值，但要让用户知道「看到的不一定是服务端的」，
     // 否则一改开关就「保存失败」，人根本不知道是读失败了。
+    if (revision !== settingsRevision || saving.value) return
     saveError.value = `读取设置失败：${e.message || e}`
   }
 }
@@ -819,35 +849,45 @@ async function loadModels() {
 
 // ── 助手设置 ──
 async function updateSettings(patch) {
-  // 先本地生效（乐观更新），失败再回滚并亮出错误——之前静默吞异常，
-  // 用户点三下设置「一点反应都没有」就是这么来的
-  const before = { enabled: settings.enabled, mode: settings.mode, disabled: { ...settings.disabled } }
+  // 合并尚未发送的设置，确保快速连点也能保存最后一次选择。
+  const before = { enabled: settings.enabled, mode: settings.mode, disabled: settings.disabled }
+  settingsRevision++
   if ('mode' in patch) settings.mode = patch.mode
   if ('enabled' in patch) settings.enabled = !!patch.enabled
   if ('disabled' in patch) settings.disabled = { ...patch.disabled }
+  clearTimeout(settingsNoticeTimer)
   saveError.value = ''
-  // 同一时刻只允许一个保存请求：连点时后一个请求体可能基于「还没回来的旧值」，
-  // 出现关→开→关的错乱，用户看到的就是「保存失败 / 点了没用」。
+  saveOk.value = ''
+  pendingSettings = { ...pendingSettings, ...patch }
   if (saving.value) return
   saving.value = true
+  let confirmed = before
+  let unsaved = null
+  let failure = null
   try {
-    const s = await AssistantAPI.saveSettings(patch)
-    if (s) {
-      settings.enabled = s.enabled ?? settings.enabled
-      settings.mode = s.mode || settings.mode
-      settings.disabled = s.disabled || settings.disabled
+    while (pendingSettings) {
+      const batch = { ...unsaved, ...pendingSettings }
+      pendingSettings = null
+      try {
+        const saved = await AssistantAPI.saveSettings(batch)
+        confirmed = { ...confirmed, ...batch, ...saved }
+        unsaved = null
+      } catch (e) {
+        unsaved = batch
+        failure = e
+      }
     }
-  } catch (e) {
-    settings.enabled = before.enabled
-    settings.mode = before.mode
-    settings.disabled = before.disabled
-    saveError.value = `保存失败：${e.message || e}`
+    Object.assign(settings, {
+      enabled: confirmed.enabled, mode: confirmed.mode, disabled: confirmed.disabled,
+    })
+    if (unsaved) {
+      saveError.value = `保存失败：${failure?.message || failure}`
+    } else {
+      saveOk.value = '已保存'
+      settingsNoticeTimer = setTimeout(() => { saveOk.value = '' }, 1800)
+    }
   } finally {
     saving.value = false
-  }
-  if (!saveError.value) {
-    saveOk.value = '已保存'
-    setTimeout(() => { if (saveOk.value === '已保存') saveOk.value = '' }, 1800)
   }
 }
 
@@ -999,6 +1039,13 @@ function safeParseArgs(raw) {
 }
 
 // ── 对话 ──
+function submitOnEnter(event) {
+  // 中文输入法用 Enter 上屏；不要拦截组合输入或把半成品发出去。
+  if (event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  sendMessage()
+}
+
 async function sendMessage(text) {
   const content = (text || inputText.value).trim()
   if (!content || streaming.value || !settings.enabled) return

@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net/http"
 	"os"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"fn-lx-player/pkg/applog"
@@ -72,6 +74,12 @@ type FetcherConfig struct {
 	//   auto_lower= 自动降档：一律先要最高，拿不到就降。
 	// 可 nil（= 跟随，即默认行为）。
 	QualityMode func() string
+	// Strategy 返回下载调度策略（config.StrategyOrder / RoundRobin / Random / Balance）。
+	// 它只决定「每首歌先问哪条渠道」，不改变允许集与音质判据。nil = order。
+	Strategy func() string
+	// Health 是音源冷却表（可 nil = 不做冷却，也不统计）。
+	// 取音计划会把冷却中的源排到后面、失败时记账，队列页据此显示冷却倒计时。
+	Health *SourceHealth
 }
 
 // modeAllowsLower 报告当前模式下「平台没有点名的档」时能不能退一步用它实际有的。
@@ -135,9 +143,114 @@ func (cfg FetcherConfig) channelsOf() []string {
 	// 再按「此刻真的能用」摘一遍：用户关掉的不复活，但洛雪没脚本 / 外挂池没源 /
 	// 原生没解析器时把那条摘掉，免得每条任务先白等一轮必然失败的解析。
 	if cap := cfg.channelAvailability(); cap != nil {
-		return config.EffectiveDownloadChannels(out, *cap)
+		out = config.EffectiveDownloadChannels(out, *cap)
 	}
 	return out
+}
+
+// strategySeq 是轮询的全局游标：每「取音计划」前进一格。
+//
+// 放在包级而不是 Queue 上，是因为取音计划由 Fetcher 闭包产生，队列只负责
+// 逐条调用 —— 让队列记住「上一首从哪条渠道开始」会多一份要持久化的状态。
+var strategySeq atomic.Uint64
+
+// applyStrategy 按调度策略给渠道排序。
+//
+// 为什么在渠道层面做、不在候选层面做：候选排序是「按实际档位从高到低」这条
+// 铁律的地盘（见 sortAttempts），拿调度去覆盖它等于让 320k 排在 flac 前面。
+// 调度只回答「先问谁」，档位仍然说话。
+func (cfg FetcherConfig) applyStrategy(channels []string) []string {
+	if len(channels) < 2 {
+		return channels
+	}
+	strategy := config.StrategyOrder
+	if cfg.Strategy != nil {
+		strategy = config.NormalizeDownloadStrategy(cfg.Strategy())
+	}
+	out := append([]string(nil), channels...)
+	switch strategy {
+	case config.StrategyRoundRobin:
+		// 轮询：每首换一条起点。用全局游标而不是随机 —— 用户要的是「均匀分摊」，
+		// 随机会连着重同一条，看起来像没生效。
+		shift := int(strategySeq.Add(1)-1) % len(out)
+		out = append(out[shift:], out[:shift]...)
+	case config.StrategyRandom:
+		r := rand.New(rand.NewSource(time.Now().UnixNano() ^ int64(strategySeq.Add(1))))
+		r.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
+	case config.StrategyBalance:
+		// 负载均衡：把最近状态最好的渠道排前面。
+		// 打分口径 = 成功次数 - 失败次数×2：一次失败比一次成功更能说明问题，
+		// 连续失败还会触发冷却（cold 的源直接排最后）。
+		snap := map[string]SourceStatus{}
+		if cfg.Health != nil {
+			for _, s := range cfg.Health.Snapshot() {
+				snap[s.ID] = s
+			}
+		}
+		score := func(id string) int {
+			switch id {
+			case config.DLChannelNative:
+				return 0
+			case config.DLChannelLx:
+				return -1 // 洛雪宿主串行、一次一条，天生比原生慢
+			case config.DLChannelMusicDL:
+				return -2
+			}
+			return 0
+		}
+		sort.SliceStable(out, func(i, j int) bool {
+			return channelBalanceScore(out[i], snap, score) > channelBalanceScore(out[j], snap, score)
+		})
+	}
+	return out
+}
+
+// channelBalanceScore 给渠道打一个「此刻该不该先用」的分。
+//
+// 单条渠道的分数取它内部各源的平均：外挂池有 20 个源，其中一两个冷却不代表
+// 整条渠道该让位。
+func channelBalanceScore(ch string, snap map[string]SourceStatus, base func(string) int) int {
+	sum, n := 0, 0
+	for id, st := range snap {
+		switch ch {
+		case config.DLChannelNative:
+			if strings.HasPrefix(id, "lx:") || isDLSourceID(id) {
+				continue
+			}
+		case config.DLChannelLx:
+			if !strings.HasPrefix(id, "lx:") {
+				continue
+			}
+		case config.DLChannelMusicDL:
+			// 洛雪伪源（lx:wy）也算「非原生」，必须在这里显式排掉，
+			// 否则它的成绩会混进外挂池的均值里。
+			if strings.HasPrefix(id, "lx:") || !isDLSourceID(id) {
+				continue
+			}
+		default:
+			continue
+		}
+		v := st.OK - st.Fails*2
+		if st.Cooling {
+			v -= 10
+		}
+		sum += v
+		n++
+	}
+	if n == 0 {
+		return base(ch) * 10
+	}
+	return sum / n
+}
+
+// isDLSourceID 判断这个源标识是不是外挂池（musicdl）的短码。
+// 原生平台是已知四家；洛雪带 "lx:" 前缀；剩下的都当外挂池。
+func isDLSourceID(id string) bool {
+	switch id {
+	case "wy", "tx", "kg", "kw":
+		return false
+	}
+	return id != ""
 }
 
 // channelAvailability 汇总三条渠道此刻的可执行性（nil = 不做这一层裁剪）。
@@ -398,6 +511,11 @@ func NewFetcher(cfg FetcherConfig) Fetcher {
 		client = &http.Client{Timeout: 4 * time.Minute}
 	}
 	return func(ctx context.Context, it Item) (Result, error) {
+		if cfg.Health != nil {
+			// 一条任务结束就把「正在使用」清掉，避免队列空闲时界面上还挂着
+			// 上一首的源（用户会以为一直在用它）。
+			defer cfg.Health.ClearActive()
+		}
 		if strings.TrimSpace(it.Name) == "" {
 			return Result{}, fmt.Errorf("缺少歌名")
 		}
@@ -448,7 +566,7 @@ func NewFetcher(cfg FetcherConfig) Fetcher {
 			// 只有逐条记录才能回答「到底试了几家、各家怎么挂的」。
 			logf("[BACKEND-DL] 尝试 %d/%d：%s 档位 %s（域名 %s）",
 				i+1, len(attempts), orDash(a.label), orDash(a.tier), applog.HostOf(a.url))
-			res, derr := downloadOne(ctx, client, cfg, it, a)
+			res, derr := runAttempt(ctx, client, cfg, it, a)
 			if derr == nil {
 				logf("[BACKEND-DL] 取音成功：%s 档位 %s（域名 %s）→ %s",
 					orDash(a.label), orDash(res.Quality), applog.HostOf(a.url), res.Path)
@@ -480,7 +598,7 @@ func NewFetcher(cfg FetcherConfig) Fetcher {
 				if next := bestLowerRemaining(attempts[i+1:], a.tier); next != nil {
 					logf("[BACKEND-DL] 无损流损坏，改试计划内的 %s 候选：%s（域名 %s）",
 						orDash(next.tier), orDash(next.label), applog.HostOf(next.url))
-					res2, derr2 := downloadOne(ctx, client, cfg, it, *next)
+					res2, derr2 := runAttempt(ctx, client, cfg, it, *next)
 					if derr2 == nil {
 						logf("[BACKEND-DL] 降档取音成功：%s 档位 %s（域名 %s）→ %s",
 							orDash(next.label), orDash(res2.Quality), applog.HostOf(next.url), res2.Path)
@@ -495,7 +613,7 @@ func NewFetcher(cfg FetcherConfig) Fetcher {
 					}
 					logf("[BACKEND-DL] 无损流损坏，尝试降档到 %s 再下一次：%s（域名 %s）",
 						lower, orDash(a.label), applog.HostOf(a.url))
-					res2, derr2 := downloadOne(ctx, client, cfg, it, *fb)
+					res2, derr2 := runAttempt(ctx, client, cfg, it, *fb)
 					if derr2 == nil {
 						logf("[BACKEND-DL] 降档取音成功：%s 档位 %s（域名 %s）→ %s",
 							orDash(fb.label), orDash(res2.Quality), applog.HostOf(fb.url), res2.Path)
@@ -539,6 +657,21 @@ type attempt struct {
 	unproven bool
 }
 
+// attemptHealthKey 把一次尝试映射到「音源健康度」表里的键。
+//
+// 挪雪候选的 source 是脚本声明的平台（wy / tx…），和原生同名 —— 不区分的话
+// 洛雪脚本出问题会把「原生网易云」一起标成冷却中，而这两条路根本不共命运。
+func attemptHealthKey(a attempt) string {
+	src := strings.ToLower(strings.TrimSpace(a.source))
+	if src == "" {
+		return ""
+	}
+	if a.channel == config.DLChannelLx && !strings.HasPrefix(src, "lx:") {
+		return "lx:" + src
+	}
+	return src
+}
+
 // planAttempts 按用户排的渠道逐条探测，返回排序后的计划（最好的在前）。
 func planAttempts(ctx context.Context, cfg FetcherConfig, it Item) ([]attempt, error) {
 	tiers := tiersFor(it.Quality)
@@ -549,7 +682,7 @@ func planAttempts(ctx context.Context, cfg FetcherConfig, it Item) ([]attempt, e
 		tiers = tiers[:1]
 	}
 	ceil := ceilingRank(tiers)
-	channels := cfg.channelsOf()
+	channels := cfg.applyStrategy(cfg.channelsOf())
 	if len(channels) == 0 {
 		return nil, fmt.Errorf("没有启用任何取音渠道")
 	}
@@ -774,6 +907,25 @@ func planAttempts(ctx context.Context, cfg FetcherConfig, it Item) ([]attempt, e
 	}
 
 	sortAttempts(attempts)
+	// 冷却中的源排到最后（而不是直接扔掉）。
+	//
+	// 为什么是「排后面」不是「过滤掉」：如果这一首歌**只有**冷却中的源能下，
+	// 硬撞一次的成功率仍然高于直接报「没有拿到任何可用直链」——用户点下载
+	// 是想要文件，不是想看冷却说明。冷却的价值在于「别再拿它当主力」。
+	if cfg.Health != nil && len(attempts) > 1 {
+		hot := make([]attempt, 0, len(attempts))
+		cold := make([]attempt, 0, len(attempts))
+		for _, a := range attempts {
+			if ok, _ := cfg.Health.Allow(attemptHealthKey(a)); ok {
+				hot = append(hot, a)
+			} else {
+				cold = append(cold, a)
+			}
+		}
+		if len(hot) > 0 {
+			attempts = append(hot, cold...)
+		}
+	}
 	if len(attempts) > maxAttempts {
 		attempts = attempts[:maxAttempts]
 	}
@@ -1645,6 +1797,28 @@ func (cfg FetcherConfig) scripts() []string {
 //
 // 复用 `/api/download/song` 而不是在这里直接写文件：命名规则、打标签、内嵌
 // 封面、写同名 .lrc、以及「盘上已有一份更好的就别覆盖」这些规矩都在那边。
+// runAttempt 是一次「候选 → 落盘尝试」的唯一入口：先报「此刻在打哪条源」，
+// 取完再给健康度记账。
+//
+// 为什么必须收成一个函数：downloadOne 有三个调用点（主循环、计划内降档、
+// 坏流降档），各自手写一遍上报必然漏掉一两处，界面上就出现「明明在下载，
+// 渠道那栏却是空的」「失败了几次源还显示健康」这类半截状态。
+func runAttempt(ctx context.Context, client *http.Client, cfg FetcherConfig, it Item, a attempt) (Result, error) {
+	key := attemptHealthKey(a)
+	// 先报源、再取音：界面上「正在下载」那行据此显示渠道，不用等整条任务结束反推。
+	if attemptReporter != nil {
+		attemptReporter(it.ID, key)
+	}
+	res, err := downloadOne(ctx, client, cfg, it, a)
+	if cfg.Health != nil {
+		// SetActive 只影响「当前在用哪条源」，Note 才决定要不要冷却：
+		// 成功清零连击，失败只在「看着像传输层问题」时累计（见 SourceHealth.Note）。
+		cfg.Health.SetActive(key)
+		cfg.Health.Note(key, err)
+	}
+	return res, err
+}
+
 func downloadOne(ctx context.Context, client *http.Client, cfg FetcherConfig, it Item, a attempt) (Result, error) {
 	payload := map[string]any{
 		"name":     it.Name,
@@ -1661,6 +1835,9 @@ func downloadOne(ctx context.Context, client *http.Client, cfg FetcherConfig, it
 		// 与自动下载一致：按最高音质入库 —— 库里已有一份 320k 时，这次拿到
 		// 无损就该换掉，而不是回一句「已存在」把无损挡在门外。
 		"upgrade_if_better": true,
+		// 进度回传的键：下载器边搬字节边按这个键往回报，队列拿它算百分比/速度/剩余。
+		// 外部调用方（AI、脚本）不传这个字段，行为与以前完全一致。
+		"progress_key": it.ID,
 	}
 	if cfg.Prefs != nil {
 		for k, v := range cfg.Prefs() {

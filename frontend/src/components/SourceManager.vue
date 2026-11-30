@@ -86,6 +86,20 @@
         </template>
       </SectionCard>
 
+      <section class="border-b border-[var(--ys-border)] px-1 py-3 text-[12px]">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <h2 class="font-medium">下载音源状态</h2>
+          <span class="text-[var(--ys-text-muted)]">当前下载：{{ activeDownloadSource ? coolingSourceLabel(activeDownloadSource) : '暂无' }}</span>
+        </div>
+        <ul v-if="coolingSources.length" class="mt-2 space-y-1">
+          <li v-for="source in coolingSources" :key="source.id" class="flex justify-between gap-2 text-amber-700" :title="source.reason">
+            <span class="min-w-0 break-all">{{ coolingSourceLabel(source.id) }}</span>
+            <span class="shrink-0 tabular-nums">剩余 {{ source.remainSec }} 秒</span>
+          </li>
+        </ul>
+        <p v-else class="mt-2 text-[var(--ys-text-muted)]">{{ downloadCooldown.enabled ? '暂无音源冷却' : '音源冷却已关闭' }}</p>
+      </section>
+
       <!-- 导入结果条：关掉弹窗也能看到刚才那批音源测成什么样 -->
       <div v-if="importNotice" class="flex items-start justify-between gap-2 rounded-xl border border-emerald-500/25 bg-[var(--ys-accent-soft)] px-3.5 py-2.5 text-[11px] text-[var(--ys-text)]">
         <span class="leading-relaxed">导入结果 · {{ importNotice }}</span>
@@ -803,6 +817,11 @@ import { SourcesAPI, ProtocolAPI, NasAPI, ConfigAPI, BackendDownloadAPI, LxHostA
 import { withBase } from '../services/basePath.js'
 import { lxRuntime } from '../engine/lx-runtime'
 import { sourceHealth } from '../services/sourceHealth'
+import { sourceCooling, coolingSourceLabel } from '../services/sourceCooling.js'
+
+const { activeSource: activeDownloadSource, cooling: coolingSources, cooldown: downloadCooldown } = sourceCooling
+onMounted(sourceCooling.start)
+onUnmounted(sourceCooling.stop)
 import {
   Plus, Trash2, X, PlayCircle, ChevronDown, Folder, FileCode,
   Gauge, ShieldOff, Loader2, Layers, Server, RotateCw,

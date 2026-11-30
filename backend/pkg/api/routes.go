@@ -102,6 +102,8 @@ var routeTable = []routeSpec{
 	// 服务端洛雪宿主：看状态（GET）与运行时开关（POST）。
 	// 开关必须当场起停子进程 —— 只写配置不会让它动起来，见 pkg/api/lxhost.go。
 	{Path: "/api/lx/host", Handler: func(s *Server) http.HandlerFunc { return s.handleLxHost }},
+	// 洛雪取音的按源冷却：哪个源被限流、还剩多久、最后一次失败原因（只读）。
+	{Path: "/api/lx/cool", Handler: func(s *Server) http.HandlerFunc { return s.handleLxCool }},
 
 	// 2.5 Charts & Playlists
 	{Path: "/api/charts/toplists", Handler: func(s *Server) http.HandlerFunc { return s.chartMgr.HandleToplists }},
@@ -212,6 +214,9 @@ var routeTable = []routeSpec{
 	{Path: "/api/library/meta-snapshots", Handler: func(s *Server) http.HandlerFunc { return s.HandleMetaSnapshots }},
 	// 旧路径只保留定时开关的写入（op=schedule），其余动作一律提示改走新接口
 	{Path: "/api/library/snapshots", Handler: func(s *Server) http.HandlerFunc { return s.handleSnapshotSchedule }},
+	{Path: "/api/library/live/scan", Handler: func(s *Server) http.HandlerFunc { return s.handleLiveScan }},
+	{Path: "/api/library/live/candidates", Handler: func(s *Server) http.HandlerFunc { return s.handleLiveCandidates }},
+	{Path: "/api/library/live/replace", Handler: func(s *Server) http.HandlerFunc { return s.handleLiveReplace }},
 	{Path: "/api/library/repair/scan", Handler: func(s *Server) http.HandlerFunc { return s.handleRepairScan }},
 	{Path: "/api/library/repair/replace", Handler: func(s *Server) http.HandlerFunc { return s.handleRepairReplace }},
 	// 候选可用性预检（v2.37.0）：列表里提前标出取不到直链的版本
@@ -221,6 +226,8 @@ var routeTable = []routeSpec{
 	{Path: "/api/library/repair/duration", Handler: func(s *Server) http.HandlerFunc { return s.HandleRepairDuration }},
 	{Path: "/api/library/repair/version-audit", Handler: func(s *Server) http.HandlerFunc { return s.HandleRepairVersionAudit }},
 	{Path: "/api/library/repair/progress", Handler: func(s *Server) http.HandlerFunc { return s.HandleTidyProgress }},
+	// 每日推荐预构建（v2.38.0）：保存开关/钟点并让常驻循环立刻重排
+	{Path: "/api/daily/prebuild", Handler: func(s *Server) http.HandlerFunc { return s.HandleDailyPrebuild }},
 	{Path: "/api/duplicates", Handler: func(s *Server) http.HandlerFunc { return s.HandleDuplicates }},
 	{Path: "/api/duplicates/resolve", Handler: func(s *Server) http.HandlerFunc { return s.HandleDuplicatesResolve }},
 

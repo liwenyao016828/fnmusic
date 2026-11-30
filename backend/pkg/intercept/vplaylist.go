@@ -174,6 +174,17 @@ func vNMGUID(id string) string { return vNMPrefix + strings.TrimSpace(id) }
 // 在线推荐永远排在前面。
 func (i *Interceptor) dailyPlaylist(ctx context.Context, r *http.Request, now time.Time) vPlaylist {
 	user := i.userKey(r)
+	// 记下「这个用户今天来过」：每日推荐预构建（daily_prebuild.go）只给认识的用户
+	// 提前算，不然等于替陌生人花钱打上游。
+	i.noteDailyUser(user)
+	return i.dailyPlaylistFor(ctx, user, now)
+}
+
+// dailyPlaylistFor 是不带 http.Request 的每日推荐生成。
+//
+// 抽出来是给**预构建**用的：预构建发生在定时器里，手上没有请求，只有用户标识。
+// 除却「用户从哪来」，它与以前的 dailyPlaylist 逐字节一致。
+func (i *Interceptor) dailyPlaylistFor(ctx context.Context, user string, now time.Time) vPlaylist {
 	ex := i.dailyExclude(user)
 	seeds := i.dailySeeds(user, now)
 

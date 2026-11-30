@@ -83,8 +83,27 @@ export function normalizeBackendTask(it) {
     sourceDetail: o.source_detail || o.sourceDetail || '',
     size: Number(o.size || 0),
     tries: Number(o.tries || 0),
+    // 执行顺序里的排位（1 = 下一个要被领走的），只在 pending 上有值。
+    // 界面靠它把「下一首待下载」紧跟在正在下载之后，而不是靠提交时间猜。
+    queuePos: Number(o.queue_pos || o.queuePos || 0),
+    // 实时下载进度（只在 downloading 上有值）：{done,total,percent,speed_bps,eta_sec}。
+    progress: normalizeProgress(o.progress),
     addedAt: Number(o.added_at || o.addedAt || 0),
     updatedAt: Number(o.updated_at || o.updatedAt || 0),
+  }
+}
+
+function normalizeProgress(p) {
+  if (!p || typeof p !== 'object') return null
+  const done = Number(p.done || 0)
+  const total = Number(p.total || 0)
+  return {
+    done,
+    total,
+    source: String(p.source || ''),
+    percent: Number(p.percent || 0),
+    speedBps: Number(p.speed_bps || p.speedBps || 0),
+    etaSec: Number(p.eta_sec || p.etaSec || 0),
   }
 }
 

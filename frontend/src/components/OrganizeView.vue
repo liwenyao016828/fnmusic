@@ -173,7 +173,7 @@
 
         <ul
           v-if="visibleItems.length"
-          class="mt-2 max-h-[420px] overflow-y-auto rounded-[8px] border border-[var(--ys-border)] bg-[var(--ys-surface-sunken)] px-2.5 py-1"
+          class="mt-2 max-h-[min(420px,60dvh)] overflow-y-auto rounded-[8px] border border-[var(--ys-border)] bg-[var(--ys-surface-sunken)] px-2.5 py-1"
         >
           <li
             v-for="(it, i) in visibleItems"

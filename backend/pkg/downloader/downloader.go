@@ -2,6 +2,7 @@ package downloader
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -68,12 +69,15 @@ type SongPayload struct {
 	// 字段名必须与 search.UnifiedSong 保持一致，否则值会在下载落盘时被静默丢掉。
 	//
 	// 0 = 平台没给：tags 的写入器对 <=0 的字段一律跳过，不会往文件里塞假值。
-	Year       int    `json:"year"`
-	Track      int    `json:"track"`
-	Disc       int    `json:"disc"`
-	Quality    string `json:"quality"`     // 前端实际解析到的音质（flac / 320k / 128k ...）
-	EmbedLyric bool   `json:"embed_lyric"` // 是否将歌词内嵌进音频文件标签
-	WriteLrc   bool   `json:"write_lrc"`   // 是否同时写出同名 .lrc 外挂歌词
+	Year    int    `json:"year"`
+	Track   int    `json:"track"`
+	Disc    int    `json:"disc"`
+	Quality string `json:"quality"` // 前端实际解析到的音质（flac / 320k / 128k ...）
+	// ProgressKey 是「进度上报的键」：后端下载队列用它把「这首下到 30%」传给界面。
+	// 外部调用方不传就是纯同步下载，不影响任何行为。
+	ProgressKey string `json:"progress_key,omitempty"`
+	EmbedLyric  bool   `json:"embed_lyric"` // 是否将歌词内嵌进音频文件标签
+	WriteLrc    bool   `json:"write_lrc"`   // 是否同时写出同名 .lrc 外挂歌词
 	// EmbedCover 是否把封面内嵌进标签。**nil = 是** —— 老调用方与前端都不传这个
 	// 字段（前端是 `{...song}` 展开），而「下载下来的歌没封面」是明显的退步，
 	// 所以缺省必须是开。要关它的只有曲率的设置项。
@@ -401,6 +405,17 @@ func (d *Downloader) DownloadOne(song SongPayload) (*SongResult, error) {
 	return d.downloadSingleSong(song)
 }
 
+// DownloadStaged downloads and validates one track in a caller-owned staging
+// directory. The caller publishes it only after rechecking the library target.
+func (d *Downloader) DownloadStaged(ctx context.Context, song SongPayload, dir string) (*SongResult, error) {
+	if dir == "" {
+		return nil, ErrNoDownloadDir
+	}
+	song.DestBase = ""
+	song.WriteLrc = false
+	return d.downloadWithStaging(ctx, song, dir)
+}
+
 // GetDownloadDir 返回当前生效的下载目录（供其它包判断文件位置）
 func (d *Downloader) GetDownloadDir() string {
 	return d.getDownloadDir()
@@ -419,6 +434,10 @@ var ErrNoDownloadDir = errors.New("还没有被授权访问任何目录，请先
 // 不是音频 / 无损校验不过 / rename 失败…），逐条手打必漏；漏掉的那条恰好就是
 // 用户来问的那条。外壳只在一个地方收口，起手记「要下什么」，收手记「结果如何」。
 func (d *Downloader) downloadSingleSong(song SongPayload) (*SongResult, error) {
+	return d.downloadWithStaging(context.Background(), song, "")
+}
+
+func (d *Downloader) downloadWithStaging(ctx context.Context, song SongPayload, stageDir string) (*SongResult, error) {
 	startedAt := time.Now()
 	// 曲库闸门的**共享**一侧：多个下载可以并行，但整理（排他）期间要等它收工，
 	// 避免「整理刚确认目标名是空的，下载正好在这一刻写进去」这种撞车（审计 M8）。
@@ -433,7 +452,7 @@ func (d *Downloader) downloadSingleSong(song SongPayload) (*SongResult, error) {
 	log.Printf("[DOWNLOAD] 开始：%s - %s（目标档位 %s，来源 %s，域名 %s）",
 		song.Singer, song.Name, dashIfEmpty(song.Quality), dashIfEmpty(song.Source), applog.HostOf(url))
 
-	res, err := d.downloadInner(song)
+	res, err := d.downloadInner(ctx, song, stageDir)
 
 	elapsed := time.Since(startedAt)
 	switch {
@@ -489,8 +508,15 @@ func briefBytes(n int64) string {
 }
 
 // downloadInner 是实际落盘流程（见上面的 downloadSingleSong 注释）。
-func (d *Downloader) downloadInner(song SongPayload) (*SongResult, error) {
-	destDir := d.getDownloadDir()
+func (d *Downloader) downloadInner(ctx context.Context, song SongPayload, stageDir string) (*SongResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	staging := stageDir != ""
+	destDir := stageDir
+	if !staging {
+		destDir = d.getDownloadDir()
+	}
 	if destDir == "" {
 		return &SongResult{
 			SongName: song.Name,
@@ -521,39 +547,43 @@ func (d *Downloader) downloadInner(song SongPayload) (*SongResult, error) {
 	// 主干总长兜底（见 pkg/namefmt.MaxBaseBytes）：DestBase 来自调用方，
 	// 也可能带回过长的名字，所以覆盖完之后再夹一次。
 	base = namefmt.Clamp(base, namefmt.MaxBaseBytes)
-	if dd := strings.TrimSpace(song.DestDir); dd != "" {
-		destDir = dd
-		if err := os.MkdirAll(destDir, 0755); err != nil {
-			return &SongResult{
-				SongName: song.Name,
-				Singer:   song.Singer,
-				Status:   "failed",
-				Error:    "创建目标目录失败: " + err.Error(),
-			}, err
+	if !staging {
+		if dd := strings.TrimSpace(song.DestDir); dd != "" {
+			destDir = dd
+			if err := os.MkdirAll(destDir, 0755); err != nil {
+				return &SongResult{
+					SongName: song.Name,
+					Singer:   song.Singer,
+					Status:   "failed",
+					Error:    "创建目标目录失败: " + err.Error(),
+				}, err
+			}
 		}
 	}
 
 	// 已存在（任意受支持扩展名且体积达标）→ 直接复用，避免重复下载。
 	// 例外：调用方明确要「升级」且现有文件是有损、本次要无损（见 UpgradeIfBetter）。
 	var replacePath string
-	if existing, ok := findExistingAudio(destDir, base); ok {
-		if !song.shouldUpgradeOver(existing) && !song.forceReplaceHere() {
-			return &SongResult{
-				SongName:     song.Name,
-				Singer:       song.Singer,
-				Status:       "already_exists",
-				Path:         filepath.ToSlash(existing),
-				Quality:      song.Quality,
-				ActualFormat: strings.TrimPrefix(strings.ToLower(filepath.Ext(existing)), "."),
-			}, nil
+	if !staging {
+		if existing, ok := findExistingAudio(destDir, base); ok {
+			if !song.shouldUpgradeOver(existing) && !song.forceReplaceHere() {
+				return &SongResult{
+					SongName:     song.Name,
+					Singer:       song.Singer,
+					Status:       "already_exists",
+					Path:         filepath.ToSlash(existing),
+					Quality:      song.Quality,
+					ActualFormat: strings.TrimPrefix(strings.ToLower(filepath.Ext(existing)), "."),
+				}, nil
+			}
+			replacePath = existing
 		}
-		replacePath = existing
 	}
 
 	// 歌曲修复：目标文件可能**小到不被认成音频**（坏文件常只有几 KB），上面那一步
 	// 就会漏掉它。这里按「调用方点名的那份」再找一次 —— 只看存不存在，不看体积、
 	// 不嗅魔数：用户已经明确说要换这一份，判据不该再由体积来否决。
-	if replacePath == "" && song.forceReplaceHere() {
+	if !staging && replacePath == "" && song.forceReplaceHere() {
 		if p, ok := findAnyFileWithBase(destDir, base); ok {
 			replacePath = p
 		}
@@ -567,7 +597,7 @@ func (d *Downloader) downloadInner(song SongPayload) (*SongResult, error) {
 	// 为什么要跳过 DestDir/DestBase：那是调用方明确指定的「替换这一份」，
 	// 候选歌名与本地文件名不一样时（见 SongPayload.DestDir 注释），不能被
 	// 库里另一份同名版本提前挡回去，否则替换永远落不到目标文件上。
-	if replacePath == "" && strings.TrimSpace(song.DestDir) == "" && strings.TrimSpace(song.DestBase) == "" {
+	if !staging && replacePath == "" && strings.TrimSpace(song.DestDir) == "" && strings.TrimSpace(song.DestBase) == "" {
 		if hit, ok := d.findInLibrary(song); ok {
 			if !song.shouldUpgradeOver(hit.Path) {
 				return &SongResult{
@@ -635,7 +665,7 @@ func (d *Downloader) downloadInner(song SongPayload) (*SongResult, error) {
 		have = fi.Size()
 	}
 
-	req, err := http.NewRequest("GET", audioURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, audioURL, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -735,7 +765,7 @@ func (d *Downloader) downloadInner(song SongPayload) (*SongResult, error) {
 	}
 
 	// 多读 1 字节以便识别「超过上限被截断」
-	written, copyErr := io.Copy(tmp, io.LimitReader(body, maxDownloadBytes+1))
+	written, copyErr := copyWithProgress(tmp, io.LimitReader(body, maxDownloadBytes+1), song.ProgressKey, have, total)
 	if copyErr != nil {
 		// 对端提前断流（unexpected EOF）不算写入失败：
 		// 已写入的数据要保留下来供下次 Range 续传，因此这里不删 .part。
@@ -895,12 +925,11 @@ func (d *Downloader) downloadInner(song SongPayload) (*SongResult, error) {
 		}
 	}
 
-	// 下载成功 → 使所在目录的扫描缓存失效，下次 NAS 页打开时自动重扫拿到新文件。
-	nas.InvalidateScanCacheFile(finalPath)
-
-	// 通知飞牛音乐重扫曲库 —— 它不会自己发现新文件，不通知的话
-	// 用户「下载完了但飞牛里看不到」。调度器会合并+节流，这里是立即返回的。
-	fnos.ScheduleLibraryRescan()
+	if !staging {
+		// 仅正式入库的文件触发扫描；暂存文件由调用方验证并安装后再通知。
+		nas.InvalidateScanCacheFile(finalPath)
+		fnos.ScheduleLibraryRescan()
+	}
 
 	// 元数据 / 封面 / 歌词写入（best-effort，失败不影响下载结果）
 	embedded := d.applyTags(finalPath, song)

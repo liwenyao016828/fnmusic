@@ -141,3 +141,49 @@ func firstNonEmpty(vals ...string) string {
 	}
 	return ""
 }
+
+// summarizeDownloadDiagnostics selects only the fields needed to diagnose a queue.
+// The full status also contains local paths and source details not needed by the model.
+func summarizeDownloadDiagnostics(body []byte) string {
+	var env struct {
+		Data *struct {
+			Ready         bool   `json:"ready"`
+			Paused        bool   `json:"paused"`
+			ActiveSource  string `json:"active_source"`
+			Subscriptions struct {
+				Managed bool `json:"managed"`
+			} `json:"subscriptions"`
+			Sources []struct {
+				ID       string `json:"id"`
+				Cooling  bool   `json:"cooling"`
+				RemainMs int64  `json:"remain_ms"`
+			} `json:"sources"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil || env.Data == nil {
+		return "后台下载状态不可用，未能诊断。"
+	}
+	d := env.Data
+	lines := []string{fmt.Sprintf("后台下载就绪: %t；队列暂停: %t；订阅已接管: %t", d.Ready, d.Paused, d.Subscriptions.Managed)}
+	if d.ActiveSource != "" {
+		lines = append(lines, "当前下载源: "+shorten(d.ActiveSource, 40))
+	} else {
+		lines = append(lines, "当前无正在使用的下载源")
+	}
+	count := 0
+	for _, src := range d.Sources {
+		if !src.Cooling {
+			continue
+		}
+		count++
+		if count <= maxPlainItems {
+			lines = append(lines, fmt.Sprintf("冷却音源 %s：剩余 %.1f 秒", shorten(src.ID, 40), float64(src.RemainMs)/1000))
+		}
+	}
+	if count == 0 {
+		lines = append(lines, "当前无冷却音源")
+	} else if count > maxPlainItems {
+		lines = append(lines, fmt.Sprintf("另有 %d 个冷却音源", count-maxPlainItems))
+	}
+	return strings.Join(lines, "\n")
+}

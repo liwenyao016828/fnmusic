@@ -151,6 +151,11 @@ export function pickSubscription(key, monitors = [], tasks = []) {
   }
 }
 
+/** 后台补下载只能从明确授权且运行中的监控取歌。 */
+export function autoDownloadMonitor(row) {
+  return row.monitors.find((m) => m.enabled && m.auto_download === true)
+}
+
 /**
  * 把监控与推送任务归并成**统一的「订阅」行** —— 一行 = 一个来源，带两个能力位。
  *
@@ -227,7 +232,7 @@ export function buildSubscriptions(monitors = [], tasks = []) {
       monitors: row.monitors,
       tasks: row.tasks,
       // 两个能力位：**任一**记录启用就算开着（与 pickSubscription 的 active 同口径）
-      download: row.monitors.some((m) => m.enabled),
+      download: !!autoDownloadMonitor(row),
       fnos: row.tasks.some((t) => t.enabled),
       // 该能力位**有没有记录**（决定勾选框是「切换」还是「新建」）
       hasDownload: row.monitors.length > 0,
@@ -294,7 +299,7 @@ export async function setCapability(row, which, enabled) {
   }
   // 「开启」只开点的那一侧 —— 「只下载、不同步飞牛」是合理诉求，别替用户做主。
   if (which === 'download') {
-    await setSubscriptionEnabled({ monitors: row.monitors, tasks: [] }, true)
+    await setSubscriptionEnabled({ monitors: row.monitors, tasks: [] }, true, { enableDownload: true })
   } else {
     await setSubscriptionEnabled({ monitors: [], tasks: row.tasks }, true)
   }
@@ -428,7 +433,7 @@ export async function subscribePlaylist({
     ok: true, monitorId, taskId: taskRes?.data?.id || '', fnosReady: true,
     message: wantDownload
       ? `已订阅：自动下载新增曲目 + 同步到飞牛歌单（${baselineText}）。之后每轮自动追新`
-      : '已订阅：同步到飞牛歌单。曲库里已有的会推上去，缺的可以补下载',
+      : '已订阅：同步到飞牛歌单。已有歌曲引用曲库文件，其他可播歌曲写入在线条目。',
   }
 }
 
@@ -468,16 +473,13 @@ function taskPayload(t) {
  * 顺带一提：`LibraryManager.vue` 的 `toggleMonitor` 回传全字段，是那个 bug 的绕行写法，
  * 现在留着无害，但**不要当成「必须回传全字段」的范例去抄**。
  *
- * ⚠️ 上面那个 bug 已经写坏了的历史数据得救 —— 界面里**没有单独改 `auto_download` 的入口**
- * （只有「新建监控」表单里有，改不了已存在的）。所以**恢复更新时主动把订阅该有的配置
- * 重新断言一遍**（`auto_download` / `embed`），这样老用户点一次「恢复更新」就能自愈。
- * 停止时不带这两个字段：局部更新只改 enabled，不去动配置。
+ * 普通恢复不改下载偏好；只有明确打开「下载到本地曲库」才打开 auto_download。
  */
-export async function setSubscriptionEnabled({ monitors = [], tasks = [] }, enabled) {
+export async function setSubscriptionEnabled({ monitors = [], tasks = [] }, enabled, { enableDownload = false } = {}) {
   const jobs = []
   for (const m of monitors) {
     if (!m?.id) continue
-    const patch = enabled ? { enabled, auto_download: true, embed: true } : { enabled }
+    const patch = enabled && enableDownload ? { enabled, auto_download: true } : { enabled }
     jobs.push(MonitorAPI.update(m.id, patch))
   }
   for (const t of tasks) {

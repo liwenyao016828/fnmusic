@@ -43,7 +43,17 @@
         class="flex flex-col overflow-hidden rounded-xl border border-[var(--ys-border)] bg-white"
         :class="embedded ? 'min-h-[420px]' : 'min-h-[460px]'"
       >
-        <DownloadQueuePanel :active-source="activeSource" />
+        <!--
+          2026-11-26 用户：「下载页面,列表太长了,看不到底部,优化一下」。
+
+          `bounded` 是修这个的关键：卡片原来只有 min-h、没有上限，于是 23 条任务时
+          它长到 2944px —— 面板里的 `flex-1 min-h-0` 拿不到确定高度，列表的
+          `overflow-y-auto` 就没机会滚，滚的是整页（3064px），分页条与底部留白
+          全被顶到最底下。现在列表自己按视口封顶（数值见面板的 `.ys-queue-list`），
+          工具条与分页条原地不动。
+          抽屉（DownloadDrawer）不传 —— 它自身高度有限，原逻辑就够。
+        -->
+        <DownloadQueuePanel :active-source="activeSource" bounded />
       </div>
     </div>
   </component>

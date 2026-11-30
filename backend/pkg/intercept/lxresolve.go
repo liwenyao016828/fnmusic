@@ -237,8 +237,26 @@ func (r lxResolver) ResolveQueries(ctx context.Context, queries []online.Query) 
 	return out, lastErr
 }
 
-// resolveOne 解析一条。tier 为空 = 用脚本声明的最高档（再没有就交给宿主默认）。
+// resolveOne 解析一条，并带上「按源冷却」这一层闸门。
+//
+// 冷却期内的调用立即失败（ErrTransient：池不缓存，上层换下一个候选），
+// 不去撞那个已经不通的源 —— 否则一条歌要白等 8s×脚本数。
+// 真正的取链在 resolveOneRaw，结果无论成败都回报给冷却表。
 func (r lxResolver) resolveOne(ctx context.Context, id, title, artist, tier string) (*online.Resolved, error) {
+	if r.i != nil {
+		if remain, ok := r.i.lxCoolRemaining(r.src); !ok {
+			return nil, lxCoolErr(r.src, remain)
+		}
+	}
+	res, err := r.resolveOneRaw(ctx, id, title, artist, tier)
+	if r.i != nil {
+		r.i.lxCoolNote(r.src, err)
+	}
+	return res, err
+}
+
+// resolveOneRaw 解析一条。tier 为空 = 用脚本声明的最高档（再没有就交给宿主默认）。
+func (r lxResolver) resolveOneRaw(ctx context.Context, id, title, artist, tier string) (*online.Resolved, error) {
 	// 只有「单条」与「轮询」两个钩子**都没有**时才算没有解析器 ——
 	// 轮询模式自己就能拿链，不需要 lxResolve 存在（单测/新宿主都走这条）。
 	if r.i == nil || (r.i.lxResolve == nil && r.i.lxResolveAll == nil) {

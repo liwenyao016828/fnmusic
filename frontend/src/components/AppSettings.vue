@@ -447,6 +447,96 @@
         />
       </DisclosureSection>
 
+      <!--
+        下载调度与冷却（2026-11-26 用户三条：「冷却时间：页面中增加冷却时间展示；
+        增加冷却设置」「下载顺序功能：新增下载顺序（调度策略）选项，支持轮询、随机、
+        负载均衡三种方式」）。
+
+        放在「取音渠道」之后：渠道决定「用哪些源」，这里决定「先问谁、撞墙后歇多久」，
+        顺序上正好接得住。
+      -->
+      <DisclosureSection
+        v-if="inGroup('scheduler')"
+        :open="openKey === 'scheduler'"
+        @toggle="toggleSection('scheduler')"
+        :summary="schedulerSummary"
+        :icon="Shuffle"
+        title="下载调度与冷却"
+        hint="调度只决定先问哪条渠道，不改变「同档位不换源」和音质阶梯；冷却按单个音源计，一个源被限流不会连累其他源。"
+      >
+        <div class="space-y-4">
+          <!-- 下载顺序（调度策略） -->
+          <div>
+            <div class="mb-1.5 text-[12px] font-medium text-[var(--ys-text)]">下载顺序</div>
+            <div class="grid gap-2 sm:grid-cols-4">
+              <button
+                v-for="o in strategyOptions"
+                :key="o.value"
+                type="button"
+                class="rounded-xl border p-2.5 text-left transition"
+                :class="strategyValue === o.value
+                  ? 'border-emerald-500/40 bg-[var(--ys-accent-soft)]'
+                  : 'border-[var(--ys-border)] bg-white hover:border-[var(--ys-border-strong)]'"
+                :title="o.desc"
+                @click="saveStrategy(o.value)"
+              >
+                <div class="text-[12.5px] font-medium text-[var(--ys-text)]">{{ o.label }}</div>
+                <div class="mt-1 text-[11px] leading-relaxed text-[var(--ys-text-muted)]">{{ o.desc }}</div>
+              </button>
+            </div>
+            <p class="mt-1.5 text-[11px] leading-relaxed text-[var(--ys-text-muted)]">
+              每首歌会按这个策略排出尝试顺序；单条任务内的候选仍然按音质档位排序，不会为了「换个源」把无损让给 320k。
+            </p>
+          </div>
+
+          <!-- 音源冷却 -->
+          <div class="border-t border-[var(--ys-border)] pt-3">
+            <div class="flex flex-wrap items-center gap-2">
+              <div class="text-[12px] font-medium text-[var(--ys-text)]">音源冷却</div>
+              <button
+                type="button"
+                role="switch"
+                :aria-checked="cooldownOn ? 'true' : 'false'"
+                class="relative h-5 w-9 shrink-0 rounded-full transition-colors"
+                :class="cooldownOn ? 'bg-[var(--ys-accent)]' : 'bg-[var(--ys-border-strong)]'"
+                :title="cooldownOn ? '点一下关闭冷却' : '点一下开启冷却'"
+                @click="toggleCooldown()"
+              >
+                <span
+                  class="absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-all"
+                  :class="cooldownOn ? 'left-[1.15rem]' : 'left-0.5'"
+                />
+              </button>
+              <span class="text-[11px] text-[var(--ys-text-muted)]">{{ cooldownOn ? '已开启' : '已关闭（会一直重试同一个源）' }}</span>
+            </div>
+            <div class="mt-2 flex flex-wrap items-center gap-2" :class="cooldownOn ? '' : 'opacity-50'">
+              <label class="text-[12px] text-[var(--ys-text)]" for="cooldown-seconds">冷却时长</label>
+              <input
+                id="cooldown-seconds"
+                v-model.number="cooldownSec"
+                type="number"
+                min="15"
+                max="1800"
+                step="15"
+                :disabled="!cooldownOn"
+                class="w-20 rounded-[8px] border border-[var(--ys-border)] bg-white px-2 py-1 text-right text-[12px] tabular-nums"
+                @change="saveCooldown(cooldownSec)"
+              />
+              <span class="text-[11px] text-[var(--ys-text-muted)]">秒</span>
+              <button
+                type="button"
+                class="text-[11px] text-[var(--ys-accent)] underline-offset-2 hover:underline disabled:opacity-40"
+                :disabled="!cooldownOn"
+                @click="saveCooldown(60)"
+              >恢复默认 60 秒</button>
+            </div>
+            <p class="mt-1.5 text-[11px] leading-relaxed text-[var(--ys-text-muted)]">
+              某个音源连续 2 次传输层失败（超时、限流、连接被断）就先歇一会儿，这段时间里它排到队尾、不再一条条撞；别的源不受影响。真结论（平台没这一档、曲目不可播）不计罚。
+            </p>
+          </div>
+        </div>
+      </DisclosureSection>
+
       <!-- 下载行为（v2.5.0 从旧「曲库管家 → 下载」标签搬来；四个开关行为原样未动） -->
       <DisclosureSection
         v-if="inGroup('behavior')"
@@ -670,6 +760,63 @@
         </div>
       </DisclosureSection>
 
+      <!-- ⑩ 每日推荐预构建（2026-11-25 新增）
+           为什么需要这一项：每日推荐的曲目是现搜现算的，一天里第一次打开要等几秒
+           才看到歌单。打开预构建后，应用会在每天固定钟点（默认 5 点）把「最近在用
+           应用的人」的日推先算好放进缓存，早上打开就是现成的。
+
+           口径：**缺省关**。预构建是替用户提前花上游配额与 LLM 配额，必须显式打开；
+           钟点只收 1–23（0 在配置里表示「没设过」）。保存走 /api/daily/prebuild，
+           而不是 /api/config —— 后者只落盘，不会重排常驻循环的定时器。 -->
+      <DisclosureSection
+        v-if="inGroup('daily')"
+        :open="openKey === 'daily'"
+        @toggle="toggleSection('daily')"
+        :summary="dailyPrebuildSummary"
+        :icon="Sparkles"
+        title="每日推荐预构建"
+        hint="在每天的固定钟点提前把「每日推荐」算好，早上打开就是现成的歌单。会提前花掉一点上游配额，所以默认关闭。"
+      >
+        <div class="space-y-3">
+          <div class="flex items-start justify-between gap-3">
+            <div class="min-w-0">
+              <div class="text-xs font-medium text-gray-700">每天提前算好</div>
+              <p class="mt-0.5 text-[11px] leading-relaxed text-[var(--ys-text-muted)]">
+                只算最近用过应用的人各自的日推；当天已经算过就跳过。
+              </p>
+            </div>
+            <button
+              role="switch"
+              :aria-checked="dailyPrebuild.enabled ? 'true' : 'false'"
+              :disabled="dailyBusy"
+              @click="toggleDailyPrebuild"
+              :class="['relative h-6 w-11 shrink-0 rounded-full transition-colors disabled:opacity-50',
+                       dailyPrebuild.enabled ? 'bg-emerald-600' : 'bg-black/[0.12]']"
+            >
+              <span :class="['absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-white shadow transition-transform',
+                             dailyPrebuild.enabled ? 'translate-x-5' : '']" />
+            </button>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="text-xs font-medium text-gray-700">每天</span>
+            <select
+              :value="dailyPrebuild.hour"
+              :disabled="dailyBusy || !dailyPrebuild.enabled"
+              class="ys-input h-8 w-[92px] text-[12px]"
+              @change="saveDailyHour($event.target.value)"
+            >
+              <option v-for="h in 23" :key="h" :value="h">{{ h }}:00</option>
+            </select>
+            <span class="text-[11px] text-[var(--ys-text-muted)]">
+              {{ dailyPrebuild.enabled
+                ? (dailyPrebuild.running ? '定时任务在跑' : '定时任务没在跑（重启后生效）')
+                : '打开后按设定钟点自动执行' }}
+            </span>
+          </div>
+          <p v-if="dailyError" class="text-[11px] leading-relaxed text-[var(--ys-danger)]">{{ dailyError }}</p>
+        </div>
+      </DisclosureSection>
+
       <!-- ⑨ 列表显示（2026-11-04 新增：网格列表每行几张卡）
            偏好键 fn_list_columns（服务端 ui_prefs.json 优先，localStorage 兜底，
            与 nas_page_size 同口径）。消费方是发现页歌单和榜单卡片网格，
@@ -758,8 +905,8 @@ import PageShell from './PageShell.vue'
 import DisclosureSection from './DisclosureSection.vue'
 // 2026-10-29：命名解析规则从「补全整理 → 歌名修复」搬来（配置不是操作）
 import NameRulesPanel from './NameRulesPanel.vue'
-import { AudioLines, ChevronDown, ChevronUp, Download, FileAudio, FileSearch, FolderCog, Info, LayoutGrid, Palette, Route, Sparkles } from 'lucide-vue-next'
-import { ConfigAPI, DownloadAPI, LogsAPI, AppAPI, ChartInjectAPI, SourcesAPI, QualityAPI, DEFAULT_AUTO_DOWNLOAD_CHANNELS } from '../api/client'
+import { AudioLines, ChevronDown, ChevronUp, Download, FileAudio, FileSearch, FolderCog, Info, LayoutGrid, Palette, Route, Shuffle, Sparkles } from 'lucide-vue-next'
+import { ConfigAPI, DownloadAPI, LogsAPI, AppAPI, ChartInjectAPI, SourcesAPI, QualityAPI, DailyPrebuildAPI, DEFAULT_AUTO_DOWNLOAD_CHANNELS } from '../api/client'
 import { QUALITY_MODE_OPTIONS, normalizeQualityMode } from '../services/qualityOverride'
 import { THEMES, loadTheme, setTheme } from '../services/theme'
 // 列表显示列数：纯逻辑（选项/归一化/类串），读写偏好在这边做（node --test 不加载 prefs）
@@ -803,10 +950,11 @@ function toggleSection(k) {
  */
 const GROUP_KEYS = {
   general: ['appearance', 'listdisplay'],
-  download: ['quality', 'channels', 'behavior'],
+  download: ['quality', 'channels', 'scheduler', 'behavior'],
   files: ['naming', 'namerules'],
   storage: ['dirs'],
   integration: ['injectedpanel'],
+  recommend: ['daily'],
   // UpdateCard 与版本/免责声明/开放接口那条收尾信息块一起算「关于」。
   about: ['about'],
 }
@@ -827,6 +975,7 @@ watch(settingsGroup, (g) => {
 })
 onMounted(() => {
   openKey.value = (GROUP_KEYS[settingsGroup.value] || [])[0] || ''
+  loadDailyPrebuild()
 })
 
 /* ── 外观（主题色，2026-10-29）────────────────────────────────────────
@@ -908,6 +1057,60 @@ function saveListColumnsPref(value) {
   logInfo('设置', `列表列数 → ${n === 0 ? '自动' : `${n} 列`}`)
 }
 
+/* ── 每日推荐预构建（2026-11-25）──────────────────────────────────────
+   走专用接口 /api/daily/prebuild，不走 ConfigAPI：那一条只落盘，不会让
+   常驻循环重排定时器（改钟点要等重启才生效，用户会以为没存上）。
+   缺省关：预构建是替用户提前花上游配额，必须显式打开。 */
+const dailyPrebuild = ref({ enabled: false, hour: 5, running: false })
+const dailyBusy = ref(false)
+const dailyError = ref('')
+const dailyPrebuildSummary = computed(() => {
+  const d = dailyPrebuild.value
+  return d.enabled ? `每天 ${d.hour}:00 提前算好` : '关闭（打开后早上打开即用）'
+})
+async function loadDailyPrebuild() {
+  try {
+    const res = await DailyPrebuildAPI.get()
+    const d = res?.data
+    if (d && typeof d === 'object') dailyPrebuild.value = { ...dailyPrebuild.value, ...d }
+  } catch {
+    // 静默：设置页主功能是别的，这一块读不到不该弹错
+  }
+}
+async function saveDailyPrebuild(patch) {
+  const prev = { ...dailyPrebuild.value }
+  dailyPrebuild.value = { ...dailyPrebuild.value, ...patch }
+  dailyBusy.value = true
+  dailyError.value = ''
+  try {
+    const res = await DailyPrebuildAPI.save(patch)
+    const bad = apiError(res)
+    if (bad) {
+      dailyPrebuild.value = prev
+      dailyError.value = fail('保存每日推荐预构建', new Error(bad))
+      return
+    }
+    const d = res?.data
+    if (d && typeof d === 'object') dailyPrebuild.value = { ...prev, ...d }
+    logInfo('设置', `每日推荐预构建 → ${dailyPrebuild.value.enabled ? `每天 ${dailyPrebuild.value.hour}:00` : '关闭'}`)
+    flash('每日推荐预构建已保存')
+  } catch (e) {
+    dailyPrebuild.value = prev
+    dailyError.value = fail('保存每日推荐预构建', e)
+  } finally {
+    dailyBusy.value = false
+  }
+}
+function toggleDailyPrebuild() {
+  if (dailyBusy.value) return
+  return saveDailyPrebuild({ enabled: !dailyPrebuild.value.enabled })
+}
+function saveDailyHour(raw) {
+  const h = Number(raw)
+  if (!Number.isFinite(h) || h === dailyPrebuild.value.hour) return
+  return saveDailyPrebuild({ hour: h })
+}
+
 
 const namingSummary = computed(() => {
   const o = namingOptions.find((x) => x.value === namingValue.value)
@@ -940,6 +1143,80 @@ function flash(msg, isError = false) {
 // 保存时要**整份带回**的原始配置 —— POST /api/config 是选择性合并，
 // 但只发一个键就等于把「其它字段」交给后端的合并规则（见 LibraryManager 同款做法）。
 const cfgRaw = ref(null)
+
+// ── 下载调度与冷却（2026-11-26 需求 m05429）──
+//
+// 策略值必须与后端 config.NormalizeDownloadStrategy 的常量一致（order/roundrobin/
+// random/balance）：存进去的是字符串，认不出的一律按 order 走。
+const STRATEGY_OPTIONS = [
+  { value: 'order', label: '顺序', desc: '按「取音渠道」里的顺序，每次都从第一条问起。可预期，适合只用一个源。' },
+  { value: 'roundrobin', label: '轮询', desc: '每下一首换一个起点，几条渠道轮流当第一。分散压力，避免只耗一家。' },
+  { value: 'random', label: '随机', desc: '每首随机打乱渠道顺序。多个源都能用时最不容易被单家限流盯上。' },
+  { value: 'balance', label: '负载均衡', desc: '按各源最近的成败自动排：成功多的先问，冷却中的排最后。' },
+]
+const strategyOptions = STRATEGY_OPTIONS
+const strategyValue = ref('order')
+// 冷却秒数：0 = 用默认 60；负数 = 关闭（与 config.SourceCooldown 同口径）。
+const cooldownSec = ref(60)
+const cooldownOn = ref(true)
+
+const strategyLabel = computed(() => (STRATEGY_OPTIONS.find((o) => o.value === strategyValue.value) || STRATEGY_OPTIONS[0]).label)
+const schedulerSummary = computed(() => `${strategyLabel.value} · ${cooldownOn.value ? `冷却 ${cooldownSec.value} 秒` : '冷却已关'}`)
+
+async function saveStrategy(v) {
+  const prev = strategyValue.value
+  if (v === prev) return
+  strategyValue.value = v
+  // 先就地写进 cfgRaw 再发请求：另一个设置项（比如冷却秒数）如果紧接着保存，
+  // 它会把 cfgRaw 整份带上 —— 不同步的话，第二次请求就把刚选的策略覆盖回旧值
+  // （2026-11-26 实测：连点「轮询」再改冷却秒数，策略会被打回顺序）。
+  cfgRaw.value = { ...(cfgRaw.value || {}), download_strategy: v }
+  try {
+    const res = await ConfigAPI.save({ ...cfgRaw.value })
+    const bad = apiError(res)
+    if (bad) {
+      strategyValue.value = prev
+      return flash(fail('保存下载顺序', new Error(bad)), true)
+    }
+    cfgRaw.value = res?.data || cfgRaw.value
+    flash('下载顺序已更新')
+  } catch (e) {
+    strategyValue.value = prev
+    flash(fail('保存下载顺序', e), true)
+  }
+}
+
+async function saveCooldown(seconds) {
+  // 关闭写 -1，开启写正数（0 会让后端回落成默认 60，那就没法表达「关闭」了）。
+  const raw = Number(seconds)
+  const value = cooldownOn.value ? (Number.isFinite(raw) && raw >= 15 ? Math.min(1800, Math.round(raw)) : 60) : -1
+  const prevSec = cooldownSec.value
+  const prevOn = cooldownOn.value
+  cooldownSec.value = value > 0 ? value : prevSec
+  cooldownOn.value = value > 0
+  // 同 saveStrategy：先把新值并进 cfgRaw，避免下一次整份保存把别的设置项写回旧值。
+  cfgRaw.value = { ...(cfgRaw.value || {}), source_cooldown_seconds: value }
+  try {
+    const res = await ConfigAPI.save({ ...cfgRaw.value })
+    const bad = apiError(res)
+    if (bad) {
+      cooldownSec.value = prevSec
+      cooldownOn.value = prevOn
+      return flash(fail('保存音源冷却', new Error(bad)), true)
+    }
+    cfgRaw.value = res?.data || cfgRaw.value
+    flash(value > 0 ? `音源冷却 ${value} 秒` : '音源冷却已关闭')
+  } catch (e) {
+    cooldownSec.value = prevSec
+    cooldownOn.value = prevOn
+    flash(fail('保存音源冷却', e), true)
+  }
+}
+
+function toggleCooldown() {
+  cooldownOn.value = !cooldownOn.value
+  saveCooldown(cooldownOn.value ? cooldownSec.value : -1)
+}
 
 const qualityOptions = QUALITY_MODE_OPTIONS
 const qualityValue = ref('')
@@ -1277,6 +1554,12 @@ async function load() {
       // 旧值（lossless/mp3_320）读到的瞬间归一到新三选一（normalizeQualityMode
       // 与后端 NormalizeQualityMode 同口径），存的时候自然就写回新值。
       qualityValue.value = normalizeQualityMode(cfg.download_quality_override)
+      // 下载调度与冷却：0/缺省 = 默认 60 秒且开启；负数 = 关闭（与后端
+      // config.SourceCooldown 同一口径，别在这里自创一套三态）。
+      strategyValue.value = cfg.download_strategy || 'order'
+      const cdSec = Number(cfg.source_cooldown_seconds || 0)
+      cooldownOn.value = cdSec >= 0
+      cooldownSec.value = cdSec > 0 ? cdSec : 60
       namingValue.value = cfg.filename_format || 'artist-title'
       downloadDir.value = cfg.download_dir || ''
       // 空串 = 默认位置，与「没配」在界面上是同一件事

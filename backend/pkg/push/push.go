@@ -586,8 +586,14 @@ func matchInLibrary(m *fnos.Music, source match.Catalog) (match.Catalog, float64
 			continue
 		}
 		for _, row := range rows {
+			// 接管后的搜索会混入在线条目（online.SearchVO）。把其虚拟 GUID
+			// 当作曲库命中会走官方加歌单接口，可能触发在线曲目的自动下载。
+			// 在线曲目由 PushTracks 的共享歌单通道处理。
+			if isOnline, _ := row["is_online"].(bool); isOnline {
+				continue
+			}
 			c := trackToCatalog(row)
-			if c.ID == "" || seen[c.ID] {
+			if c.ID == "" || online.IsRealID(c.ID) || seen[c.ID] {
 				continue
 			}
 			seen[c.ID] = true

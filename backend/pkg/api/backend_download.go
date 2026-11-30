@@ -214,6 +214,30 @@ func (s *Server) HandleBackendDownloadStatus(w http.ResponseWriter, r *http.Requ
 		paused = s.backendDL.Paused()
 	}
 	managed := s.backendDL != nil && avail.Ready
+	// 音源冷却与「此刻正用哪条源」：从队列的取音配置里取，不另存一份状态。
+	sources := []backenddl.SourceStatus{}
+	activeSource := ""
+	cooldown := backenddl.CooldownInfo{}
+	if h := s.backendCfg.Health; h != nil {
+		sources = h.Snapshot()
+		activeSource = h.ActiveSource()
+		cooldown = h.Cooldown()
+	}
+	// 兜底：健康表的「正在用」标记只在**一次取音尝试期间**为真，而一次尝试可能
+	// 只有零点几秒（本地千兆下 26MB 不到半秒）。界面按秒轮询，很容易整段错过它，
+	// 于是「当前下载源」总是空 —— 用正在下载那条任务自己记的源补上（那份从开始
+	// 下载一直保留到任务结束），两者任一有值就够用户看。
+	if activeSource == "" && s.backendDL != nil {
+		for _, it := range s.backendDL.List() {
+			if it.Status != backenddl.StatusDownloading || it.Progress == nil {
+				continue
+			}
+			if it.Progress.Source != "" {
+				activeSource = it.Progress.Source
+				break
+			}
+		}
+	}
 	subReason := ""
 	if !managed {
 		subReason = avail.Reason
@@ -232,6 +256,14 @@ func (s *Server) HandleBackendDownloadStatus(w http.ResponseWriter, r *http.Requ
 			"dir":    avail.Dir,
 			"paused": paused,
 			"stats":  stats,
+			// 音源冷却与「此刻正用哪条源」（2026-11-26 用户：「音源页面：增加展示
+			// 当前处于冷却状态的音源（哪些源在冷却,冷却时间,当前下载使用的源）」）。
+			// 冷却开关与时长是全局设置（设置 → 下载 → 音源冷却），这里一并回报，
+			// 页面才能把「没开冷却」和「开着但暂时没有源在冷却」区分开 —— 两者
+			// 在界面上长得一样，可用户要做的事完全不同。
+			"sources":       sources,
+			"active_source": activeSource,
+			"cooldown":      cooldown,
 			"subscriptions": map[string]interface{}{
 				"managed": managed,
 				"reason":  subReason,

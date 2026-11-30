@@ -95,6 +95,71 @@ func TestPushTracksWritesMissingAsOnline(t *testing.T) {
 	}
 }
 
+func TestPushTracksSkipsInjectedSearchResults(t *testing.T) {
+	track := Track{Name: "晴天", Artist: "周杰伦", Duration: 269, SongID: "123"}
+	injected := online.Track{Platform: "tx", PlatformID: "search-hit", Title: track.Name,
+		Artists: []string{track.Artist}, Duration: track.Duration}
+	onlineRow := online.SearchVO(injected, online.Playback{}, false)
+	const localGUID = "d88039ff564c4de9aef5ab2d46d3de25"
+	localRow := map[string]any{"guid": localGUID, "title": track.Name, "artist": track.Artist, "duration": track.Duration}
+	for _, tc := range []struct {
+		name      string
+		rows      []map[string]any
+		wantLocal bool
+	}{
+		{name: "online only", rows: []map[string]any{onlineRow}},
+		{name: "raw online ID", rows: []map[string]any{{"guid": injected.RealID(), "title": track.Name, "artist": track.Artist, "duration": track.Duration}}},
+		{name: "local alongside online", rows: []map[string]any{onlineRow, localRow}, wantLocal: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var nativeAdds atomic.Int32
+			m := fakeMusic(t, map[string]http.HandlerFunc{
+				"/music/api/v1/search/track":               jsonHandler(okBody(tc.rows)),
+				"/music/api/v1/track/playlist-detail/list": jsonHandler(okBody([]map[string]any{})),
+				"/music/api/v1/playlist/add-track": func(w http.ResponseWriter, r *http.Request) {
+					nativeAdds.Add(1)
+					var body struct {
+						GUID       string   `json:"guid"`
+						TrackGUIDs []string `json:"trackGUIDs"`
+					}
+					if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+						t.Error(err)
+					} else if !tc.wantLocal || body.GUID != "pl-1" || len(body.TrackGUIDs) != 1 || body.TrackGUIDs[0] != localGUID {
+						t.Errorf("unexpected native add: %+v", body)
+					}
+					_, _ = w.Write([]byte(`{"code":0}`))
+				},
+			})
+			var shared []online.Track
+			res, err := PushTracks(m, []Track{track}, Options{
+				Title: "目标", FnosGUID: "pl-1", Platform: "wy",
+				OnlineSink: func(guid string, tracks []online.Track) (int, error) {
+					if guid != "pl-1" {
+						t.Errorf("shared playlist GUID = %q", guid)
+					}
+					shared = append(shared, tracks...)
+					return len(tracks), nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantLocal {
+				if nativeAdds.Load() != 1 || len(shared) != 0 || res.Added != 1 || res.Items[0].FnosTrackGUID != localGUID {
+					t.Fatalf("need only the local library match: adds=%d shared=%+v result=%+v", nativeAdds.Load(), shared, res)
+				}
+				return
+			}
+			if nativeAdds.Load() != 0 || res.Matched != 0 || len(res.Pushed) != 0 || res.OnlineAdded != 1 || !res.Items[0].Online {
+				t.Fatalf("need only a shared online entry: adds=%d result=%+v", nativeAdds.Load(), res)
+			}
+			if len(shared) != 1 || shared[0].Platform != "wy" || shared[0].PlatformID != track.SongID {
+				t.Fatalf("shared entry should use the subscription source: %+v", shared)
+			}
+		})
+	}
+}
+
 // 曲库里同名但是另一个版本 → 也走在线，不顶替歌单这一版。
 func TestPushTracksWritesVersionDiffAsOnline(t *testing.T) {
 	var gotTracks []online.Track
@@ -607,6 +672,50 @@ func TestPushTracksAdoptsLocalTracksAfterScan(t *testing.T) {
 	}
 	if len(got.Pushed) != 1 || got.Pushed[0].GUID != "tr-1" {
 		t.Fatalf("收编的曲目应记入 Pushed 供保留期清理：%+v", got.Pushed)
+	}
+}
+
+func TestPushTracksDoesNotAdoptInjectedSearchResult(t *testing.T) {
+	oldDelay := adoptPollDelay
+	adoptPollDelay = 0
+	t.Cleanup(func() { adoptPollDelay = oldDelay })
+
+	track := Track{Name: "晴天", Artist: "周杰伦", Duration: 269, SongID: "123"}
+	onlineRow := online.SearchVO(online.Track{Platform: "wy", PlatformID: track.SongID, Title: track.Name,
+		Artists: []string{track.Artist}, Duration: track.Duration}, online.Playback{}, false)
+	var scanned atomic.Bool
+	m := fakeMusic(t, map[string]http.HandlerFunc{
+		"/music/api/v1/search/track": func(w http.ResponseWriter, _ *http.Request) {
+			rows := []map[string]any{}
+			if scanned.Load() {
+				rows = append(rows, onlineRow)
+			}
+			_ = json.NewEncoder(w).Encode(okBody(rows))
+		},
+		"/music/api/v1/track/playlist-detail/list": jsonHandler(okBody([]map[string]any{})),
+		"/music/api/v1/shared-library/scan-all": func(w http.ResponseWriter, _ *http.Request) {
+			scanned.Store(true)
+			_, _ = w.Write([]byte(`{"code":0}`))
+		},
+		"/music/api/v1/playlist/add-track": func(w http.ResponseWriter, _ *http.Request) {
+			t.Error("an injected result must not be added as a scanned library track")
+			_, _ = w.Write([]byte(`{"code":0}`))
+		},
+	})
+	res, err := PushTracks(m, []Track{track}, Options{
+		Title: "目标", FnosGUID: "pl-1", Platform: "wy",
+		LocalIndex: func() []LocalTrack {
+			return []LocalTrack{{Path: "/music/晴天.flac", Name: track.Name, Artist: track.Artist, Duration: track.Duration}}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.ScanTriggered || res.LocalMatched != 1 || res.LocalAdopted != 0 || res.Added != 0 || len(res.Pushed) != 0 {
+		t.Fatalf("file should remain local pending adoption: %+v", res)
+	}
+	if len(res.Missing) != 0 || res.Items[0].Source != SourceLocal || res.Items[0].FnosTrackGUID != "" {
+		t.Fatalf("existing local file should not be reported missing or adopted: %+v", res.Items)
 	}
 }
 

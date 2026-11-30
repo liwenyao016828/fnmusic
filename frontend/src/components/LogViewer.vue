@@ -118,7 +118,7 @@
         当前筛选条件下没有匹配的日志 —— 试试放宽级别 / 来源，或清空搜索词
       </p>
       <template v-else>
-        <div class="max-h-[620px] divide-y divide-[var(--ys-border)] overflow-y-auto">
+        <div class="max-h-[min(620px,60dvh)] divide-y divide-[var(--ys-border)] overflow-y-auto">
           <div v-for="(e, i) in visibleServer" :key="i" class="flex items-start gap-3 px-4 py-2">
             <!-- 显示浏览器本地时间（含日期），不再直显 NAS 的 UTC 墙钟。
                  title 里保留后端原始 RFC3339，便于与导出包逐行对照。 -->
@@ -156,7 +156,7 @@
       <p v-if="!visibleTaskRuns.length" class="m-3 rounded-xl border border-dashed border-[var(--ys-border)] bg-black/[0.015] py-12 text-center text-[12px] text-[var(--ys-text-aux)]">
         {{ onlyFailed ? '没有失败的任务记录' : '还没有任务执行记录 —— 下载、整理、推送每跑一次都会记在这里' }}
       </p>
-      <div v-else class="max-h-[620px] divide-y divide-[var(--ys-border)] overflow-y-auto">
+      <div v-else class="max-h-[min(620px,60dvh)] divide-y divide-[var(--ys-border)] overflow-y-auto">
         <div v-for="(r, i) in visibleTaskRuns" :key="i" class="flex flex-wrap items-start gap-3 px-4 py-2.5">
           <span class="shrink-0 pt-0.5 font-mono text-[11px] text-gray-500">{{ r.at }}</span>
           <span class="shrink-0 rounded-full bg-black/[0.05] px-2 py-0.5 text-[10px] text-[var(--ys-text-muted)]">{{ r.kind }}</span>
@@ -178,7 +178,7 @@
         {{ onlyFailed ? '没有失败的操作记录' : '还没有操作记录 —— 播放、搜索、下载、保存设置等操作都会记在这里；出错时附带完整信息' }}
       </p>
       <template v-else>
-        <div class="max-h-[620px] divide-y divide-[var(--ys-border)] overflow-y-auto">
+        <div class="max-h-[min(620px,60dvh)] divide-y divide-[var(--ys-border)] overflow-y-auto">
           <div v-for="(e, i) in visibleLocal" :key="i" class="flex items-start gap-3 px-4 py-2">
             <span class="shrink-0 pt-0.5 font-mono text-[11px] text-gray-500" :title="e.time || e.at">{{ localTime(e) }}</span>
             <span

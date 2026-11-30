@@ -41,7 +41,7 @@ import (
 )
 
 // CurrentVersion 应用版本号。发布新版本时与 fpk-package/manifest 的 version 同步修改。
-const CurrentVersion = "2.37.2"
+const CurrentVersion = "2.38.0"
 
 // CurrentAppName 对外暴露的应用标识，必须与 fpk-package/manifest 的 appname 一致。
 //
@@ -161,6 +161,9 @@ type Server struct {
 	repairScan    func(r *http.Request, dir string) (intercept.RepairScanResult, error)
 	repairReplace func(r *http.Request, req intercept.TrackReplaceRequest) (intercept.TrackReplaceResult, error)
 
+	// 绑定 Live 候选与用户查看时的本地文件，避免替换到已变化的目标。
+	livePreviews livePreviewStore
+
 	// 候选可用性预检（v2.37.0）：只解析不下载，用来在列表里提前标出「点了会失败」的版本。
 	repairProbe func(r *http.Request, items []intercept.TrackProbeItem) []intercept.TrackProbeResult
 
@@ -177,6 +180,15 @@ type Server struct {
 	upgradeStatus func() map[string]any
 	upgradeReload func() // 设置改完让轮子立刻按新值重排（内存 → 运行态）
 	upgradeRun    func(clearCooldown bool) (dispatched int, pending int, err string)
+
+	// 每日推荐预构建的设置面（见 pkg/api/daily_prebuild.go / pkg/intercept/daily_prebuild.go）。
+	//
+	// 与 upgrade* 同一个理由：开关要落盘、循环要重排、状态要能看见。
+	dailyPrebuildReload  func()
+	dailyPrebuildRunning func() bool
+
+	// 洛雪取音的按源冷却快照（见 pkg/api/lxcool.go / pkg/intercept/lxhealth.go）。
+	lxCoolSnapshot func() []intercept.LxCoolInfo
 
 	apiToken string
 	// authMode 生效的鉴权模式（none / lan / token），由 FN_AUTH_MODE + FN_API_TOKEN 解析

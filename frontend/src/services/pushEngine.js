@@ -29,7 +29,7 @@ import { backendDownload } from './backendDownload.js'
 import { markLoaded } from './viewCache.js'
 import { ok as notifyOk, fail as notifyFail } from './feedback.js'
 import {
-  buildSubscriptions, setCapability, setPushEnabled, subscribePlaylist, fnosReady,
+  autoDownloadMonitor, buildSubscriptions, setCapability, setPushEnabled, subscribePlaylist, fnosReady,
   SUBSCRIBE_INTERVAL_MINUTES,
 } from './subscribe.js'
 
@@ -330,8 +330,9 @@ async function enqueueSongs(items, platform, rowKey = '') {
  */
 async function fillRow(row, { auto = false, limit = 0 } = {}) {
   if (!row || fillingKey.value) return null
-  const mon = row.monitors[0] || null
-  const task = row.tasks[0] || null
+  const mon = auto ? autoDownloadMonitor(row) : row.monitors[0]
+  if (auto && !mon) return null
+  const task = auto ? null : row.tasks[0]
 
   fillingKey.value = row.key
   fillProgress.value = ''
@@ -524,7 +525,7 @@ function clearFillTimers() {
  *  3. **`autoTried`** —— 每首只自动试一次。失败的不回写、仍是 pending，
  *     不拦的话会每轮重试同一批，无限循环。失败的留给用户手点「补下载」重来。
  */
-async function autoFillPending() {
+async function autoFillPending(rowKey = '') {
   if (fillingKey.value || autoFilling.value) return
   // 后端队列接管了订阅下载时，这里必须让开：后端监控调度发现新歌后会自己
   // 入队（ClientID = mon:...，幂等）并等到成功才记 downloaded。前端再补一遍
@@ -536,6 +537,7 @@ async function autoFillPending() {
   // 这条闸门就是它的开关。
   if (backendDownload.subscriptionsManaged.value === true) return
   for (const row of subscriptions.value) {
+    if (rowKey && row.key !== rowKey) continue
     // 被停止的行一律跳过 —— 服务端 enabled 也能拦住，但停止是**立即生效**的，
     // 不能等下一轮 loadMonitors 刷回来（那一轮结束前用户已经看到队列还在涨）。
     // 下载队列点了「停止全部」同样跳过（`producerStopped` 含这条），
@@ -552,7 +554,7 @@ async function autoFillPending() {
     // 见 `autoFilledRun` 的说明 —— 这条就是「不再自动抓历史遗留待下载」的闸门。
     if (autoFilledRun.get(row.key) === runKeyOf(row)) continue
     if (!row.pendingCount) continue
-    const mon = row.monitors[0]
+    const mon = autoDownloadMonitor(row)
     if (!mon) continue
 
     // 闸门 2：上一批还在队列里跑 → 让开
@@ -833,10 +835,7 @@ async function runRow(row) {
     // 用户 2026-10-23 的原话：「订阅页面里补下载是否可以和勾选下载到本地曲库，
     // 然后点击立即执行合并，实现勾选，执行，下载。」
     //
-    // 所以这里把「发现 → 补下载」并成一次动作：
-    //   · 勾了下载：不说「已触发」这种要用户再理解一遍的话，直接说「正在发现并下载」；
-    //   · 没勾：保持原样（只发现、登记成待下载），因为那是订阅更新的原逻辑 ——
-    //     记录留在订阅页，状态如实显示「只发现未下载」。
+    // 只有这条订阅开启了下载，手动执行才顺带补它刚发现的曲目。
     const downloading = !!row.download
     notify(downloading ? '正在发现并下载，稍后自动刷新' : '已触发，稍后自动刷新')
 
@@ -844,17 +843,8 @@ async function runRow(row) {
       await loadMonitors()
       loadPushTasks()
       loadPushRuns()
-      // 监控轮把新歌登记成「待下载」之后**立刻**自动补一次。
-      // 用户点「立即执行」就是想让歌下下来，不该再干等一个 8 秒轮询周期
-      // （后端 run 是异步的，所以给 5 秒让发现+登记先跑完；没赶上还有轮询兜底）。
-      //
-      // 勾了下载时这里要**等到真的入队**（autoFillPending 是异步的，不等就会
-      // 在「待下载 N 首」还没消失时给用户回一句「已触发」，看起来像没执行）。
-      if (downloading) {
-        await autoFillPending()
-      } else {
-        autoFillPending()
-      }
+      // 监控轮异步发现新歌。仅补当前显式开启下载的订阅，其余由各自的调度轮处理。
+      if (downloading) await autoFillPending(row.key)
     }, 5000)
     return { ok: true }
   } catch (e) {
@@ -903,6 +893,8 @@ async function saveRowSettings(row, f) {
     const jobs = []
     for (const m of row.monitors) {
       jobs.push(MonitorAPI.update(m.id, {
+        enabled: !!f.wantDownload,
+        auto_download: !!f.wantDownload,
         quality: f.quality,
         max_downloads: Number(f.max_downloads) || 0,
         exclude_kw: f.exclude_kw,
@@ -915,6 +907,7 @@ async function saveRowSettings(row, f) {
         id: t.id, name: t.name, provider: t.provider,
         source_kind: t.source_kind, source_id: t.source_id,
         target_title: f.target_title,
+        enabled: !!f.wantFnos,
         sync_cover: !!f.sync_cover,
         interval_minutes: Number(f.interval_minutes) || 0,
         retention_mode: f.retention_mode,

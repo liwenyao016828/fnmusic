@@ -53,6 +53,23 @@
 
         <div class="ys-download-actions flex min-w-0 flex-wrap items-center justify-end gap-0.5">
           <!--
+            音源冷却提示（2026-11-26 用户：「冷却时间：页面中增加冷却时间展示」）。
+            只在真有源在冷却时出现 —— 正常情况下这一格不存在，不占版面。
+            点进「音源管理」看全量：这里只回答「现在是不是有源在歇、还要多久」。
+          -->
+          <button
+            v-if="coolingCount > 0"
+            type="button"
+            class="mr-auto flex shrink-0 items-center gap-1 rounded-full bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-700 transition-colors hover:bg-amber-100"
+            :title="coolingTitle"
+            @click="navigateTo('sources')"
+          >
+            <Snowflake class="h-3.5 w-3.5" :stroke-width="1.9" />
+            <span>{{ coolingCount }} 个源冷却中</span>
+            <span v-if="coolSoonest > 0" class="font-mono opacity-80">{{ coolSoonestLabel }}</span>
+          </button>
+
+          <!--
             队列的「暂停 / 继续」合成**一个常显的切换按钮**：此刻能做什么就画什么。
             用户 2026-10-25：「下载页面我怎么看到的还是没有继续的三角形图标」——
             根因不是图标错了，而是原来两个按钮都带 `v-if`（队列暂停 / 有暂停任务），
@@ -83,11 +100,18 @@
             :aria-label="act.label"
             :class="[
               'ys-download-action ys-press flex shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-full px-2 py-1.5 text-[11.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-35',
-              act.highlight
-                ? 'text-emerald-600 hover:bg-emerald-50'
-                : act.danger
-                  ? 'text-rose-600 hover:bg-rose-50'
-                  : 'text-[var(--ys-text-muted)] hover:bg-black/[0.05] hover:text-[var(--ys-text)]',
+              /**
+               * armed = 危险动作已经在等第二次点击（2026-11-26）。这一步用**实心红**
+               * 而不是再加一层浅红：浅红与旁边普通按钮的红字太像，用户分不清
+               * 「刚才那次点到了没有」。
+               */
+              act.armed
+                ? 'bg-rose-600 text-white hover:bg-rose-600'
+                : act.highlight
+                  ? 'text-emerald-600 hover:bg-emerald-50'
+                  : act.danger
+                    ? 'text-rose-600 hover:bg-rose-50'
+                    : 'text-[var(--ys-text-muted)] hover:bg-black/[0.05] hover:text-[var(--ys-text)]',
             ]"
             @click="onQueueMenu(act.id)"
           >
@@ -152,8 +176,29 @@
     </span>
   </div>
 
-  <!-- 4. 任务列表内容区 -->
-  <div class="download-task-list min-h-0 flex-1 space-y-2 overflow-y-auto bg-[var(--ys-surface-sunken)] p-3 sm:p-4">
+  <!--
+    4. 任务列表内容区
+
+    2026-11-26 用户：「下载页面,列表太长了,看不到底部,优化一下」。
+
+    根因不是列表没写 `overflow-y-auto`，而是它**从来没机会滚**：`flex-1 min-h-0`
+    要求祖先链有确定高度，而这一页的卡片只写了 `min-h-[420px]`、没有上限 ——
+    23 条任务时卡片长到 2944px，列表自身撑开到同样高度，于是滚的是整页（3064px），
+    分页条被顶到最底下，用户得先滚过 23 张卡才看得见「清除记录」在哪一页。
+
+    所以给列表**自己**一个上限。但上限不能写死：2026-11-26 第一次修的时候用了
+    `calc(100dvh - 21.25rem)`，那个 21.25rem 是照某一刻的头部开销量出来的魔法数，
+    窗口一变（窄屏折行、浏览器外框、飞牛面板内嵌）就对不上，用户随即反馈
+    「整页高度是不是固定值」。现在的做法是**量**：读列表自己的位置、分页条高度和
+    页面底部留白（--pb-clear），算出「现在还剩多少高度可用」再设 max-height，
+    窗口尺寸变化时重算。见 fitList()。
+  -->
+  <div
+    ref="listEl"
+    class="download-task-list min-h-0 flex-1 space-y-2 overflow-y-auto bg-[var(--ys-surface-sunken)] p-3 sm:p-4"
+    :class="bounded ? 'ys-queue-list' : ''"
+    :style="bounded ? listStyle : null"
+  >
     <!--
       按序号快速勾选（2026-10-23 用户：「多选框上方增加多选功能，比如输入 100 就是 0-100，
       也可以输入 11-200」）。行号 = 每行最左边那一列 #，**按当前筛选后的可见列表数**：
@@ -277,6 +322,12 @@
             >
               <Clock class="w-3 h-3 text-gray-500" />
               <span>后台排队中</span>
+              <!-- 执行顺序：1 = 下一个就要开下的那条（后端现算，不是猜的） -->
+              <span
+                v-if="task.queuePos"
+                class="ml-0.5 rounded bg-white px-1 font-mono text-[9px] text-gray-600"
+                :title="`按当前调度策略，这是第 ${task.queuePos} 个要执行的任务`"
+              >{{ task.queuePos === 1 ? '下一个' : `第 ${task.queuePos} 位` }}</span>
             </span>
 
             <!-- 后台下载中 -->
@@ -385,6 +436,40 @@
           />
         </div>
 
+        <!--
+          正在下载的「常见信息」（2026-11-26 用户：「『正在下载』标签：在现有标签后
+          增加渠道、下载进度、预计时间等常见信息。」）
+
+          渠道取后端上报的「此刻在打哪条源」（progress.source），进度/速度/剩余由
+          下载器边搬字节边回传（200ms 一次，队列做滑动平均）。拿不到长度时（对端没给
+          Content-Length）只显示已下字节数，不画进度条 —— 画一条永远停在 0% 的灰条
+          比不画更容易被当成卡住。
+        -->
+        <div v-if="task.status === 'downloading'" class="mt-1 space-y-1">
+          <div class="flex flex-wrap items-center gap-1.5 text-[10px]">
+            <span
+              v-if="activeChannel(task)"
+              class="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-emerald-700"
+              :title="`此刻正在用的取音源：${activeChannel(task)}`"
+            >源 {{ activeChannel(task) }}</span>
+            <span v-if="progressPercent(task) !== null" class="font-mono text-emerald-700">{{ progressPercent(task) }}%</span>
+            <span v-if="downloadedText(task)" class="font-mono text-gray-500">{{ downloadedText(task) }}</span>
+            <span v-if="speedText(task)" class="font-mono text-gray-500">{{ speedText(task) }}</span>
+            <span v-if="etaText(task)" class="text-gray-500">剩余 {{ etaText(task) }}</span>
+            <span v-else-if="progressPercent(task) === null" class="text-gray-400">正在解析直链…</span>
+          </div>
+          <div
+            v-if="progressPercent(task) !== null"
+            class="h-1 overflow-hidden rounded-full bg-[var(--ys-surface-sunken)]"
+            role="progressbar"
+            :aria-valuenow="progressPercent(task)"
+            aria-valuemin="0"
+            aria-valuemax="100"
+          >
+            <div class="h-full rounded-full bg-[var(--ys-accent)] transition-[width] duration-300" :style="{ width: progressPercent(task) + '%' }"></div>
+          </div>
+        </div>
+
         <div v-if="task.path" class="flex min-w-0 items-center gap-1.5 text-xs text-[var(--ys-text-muted)]">
           <Folder class="h-4 w-4 shrink-0" :stroke-width="1.8" aria-hidden="true" />
           <span class="truncate" :title="task.path">{{ task.path }}</span>
@@ -489,6 +574,7 @@
   </div>
 
   <ListPager
+    ref="pagerEl"
     label="下载任务分页"
     :page="page"
     :page-size="pageSize"
@@ -578,6 +664,8 @@ import { downloadManager } from '../services/downloadManager'
 import { platformName } from '../services/libraryFields'
 import SelectField from './SelectField.vue'
 import { backendDownload } from '../services/backendDownload.js'
+import { sourceCooling, coolingSourceLabel } from '../services/sourceCooling.js'
+import { navigateTo } from '../services/navBus'
 import RangeSelectBar from './RangeSelectBar.vue'
 import { pickByIndexes } from '../services/rangeSelect'
 import { explainFailure } from '../services/failureBadge'
@@ -588,14 +676,109 @@ import { ok as notifyOk, warn as notifyWarn } from '../services/feedback'
 import {
   X, RotateCw, Trash2, Check, Folder,
   AlertCircle, Loader2, Music2, Clock, Pause, PlayCircle, Square,
-  ListChecks, Eraser, RotateCcw, RefreshCw, Info
+  ListChecks, Eraser, RotateCcw, RefreshCw, Info, Snowflake
 } from 'lucide-vue-next'
 
 const props = defineProps({
-  activeSource: Object
+  activeSource: Object,
+  /**
+   * 列表区是否按视口封顶（页面用法传 true；抽屉不传 —— 抽屉自身高度有限，
+   * `flex-1 min-h-0` 已经能正常滚，再封一层反而会压出空白）。
+   * 具体高度由本组件 `<style>` 里的 `.ys-queue-list` 负责，见那里的实测数值。
+   */
+  bounded: { type: Boolean, default: false },
 })
 
+/**
+ * 列表区高度：量出来，不写死。
+ *
+ * 为什么不用 CSS 的 `calc(100dvh - Nrem)`：那个 N 会有任意一个头部布局就失效 ——
+ * 窄屏工具栏折行、浏览器外框、飞牛面板内嵌 iframe 都算。用户 2026-11-26 追问
+ * 「整页高度是固定值吗」，答案就是不能固定。
+ *
+ * 算法：可用高度 = 视口高 - 列表顶部 - 分页条高度 - 页面底部留白(-pb-clear)。
+ * 列表顶部与分页条高度都是当场量的；页面底部留白读 CSS 变量，播放条/底部标签栏
+ * 变化时那个变量也会跟着变，所以这里能一起自适应。
+ *
+ * 兜底：量不出来（组件还没挂、display:none）时不动 style，退给 `.ys-queue-list` 的
+ * `max-height: max(240px, 55dvh)`。
+ */
+const listEl = ref(null)
+const pagerEl = ref(null)
+const listStyle = ref(null)
+const LIST_MIN = 200
+
+function readPx(name) {
+  const raw = getComputedStyle(document.documentElement).getPropertyValue(name).trim()
+  const n = parseFloat(raw)
+  return Number.isFinite(n) ? n : 0
+}
+
+function fitList() {
+  const list = listEl.value
+  if (!props.bounded || !list || !list.offsetParent) {
+    listStyle.value = null
+    return
+  }
+  const rect = list.getBoundingClientRect()
+  if (rect.height === 0 && rect.top === 0) {
+    listStyle.value = null
+    return
+  }
+  const pagerH = pagerEl.value?.$el?.getBoundingClientRect?.().height || 0
+  // 下边界要取「真正滚动的那个祖先」的底边，不是 window.innerHeight ——
+  // 页面外面还套着灰框架与圆角卡片，用视口高会多算出几十像素（实测 693 vs 641），
+  // 结果就是列表算高了、整页又冒出一点外滚。
+  let bottom = window.innerHeight
+  let padBottom = readPx('--pb-clear')
+  for (let n = list.parentElement; n && n !== document.body; n = n.parentElement) {
+    const st = getComputedStyle(n)
+    if (/(auto|scroll)/.test(st.overflowY)) {
+      bottom = n.getBoundingClientRect().bottom
+      // 页面底部留白也必须让出来：PageShell 用 pb-24 / 触屏 .pb-dock（读 --pb-clear），
+      // 两套机制并存，所以直接量滚动内容自己的 padding-bottom，别猜。
+      const content = n.firstElementChild
+      const pb = content ? parseFloat(getComputedStyle(content).paddingBottom) : 0
+      if (Number.isFinite(pb) && pb > padBottom) padBottom = pb
+      break
+    }
+  }
+  const available = bottom - rect.top - pagerH - padBottom - 12
+  listStyle.value = { maxHeight: `${Math.max(LIST_MIN, Math.round(available))}px` }
+}
+
+let listObserver = null
+let fitTimer = 0
+function scheduleFit() {
+  clearTimeout(fitTimer)
+  fitTimer = setTimeout(fitList, 60)
+}
+
+onMounted(() => {
+  if (!props.bounded) return
+  // 首帧量一次（等布局稳定），之后窗口尺寸 / 内容高度变化都重算。
+  requestAnimationFrame(() => {
+    fitList()
+    window.addEventListener('resize', scheduleFit)
+    if (typeof ResizeObserver !== 'undefined') {
+      listObserver = new ResizeObserver(scheduleFit)
+      if (document.body) listObserver.observe(document.body)
+    }
+  })
+})
+onBeforeUnmount(() => {
+  clearTimeout(fitTimer)
+  window.removeEventListener('resize', scheduleFit)
+  listObserver?.disconnect()
+  listObserver = null
+})
+watch(() => [page.value, pageSize.value, props.bounded], scheduleFit)
+
 const DOWNLOAD_PAGE_SIZES = [12, 24, 48, 96]
+const coolingCount = computed(() => sourceCooling.cooling.value.length)
+const coolSoonest = sourceCooling.soonestSec
+const coolSoonestLabel = computed(() => `最快 ${coolSoonest.value} 秒`)
+const coolingTitle = computed(() => sourceCooling.cooling.value.map(s => `${coolingSourceLabel(s.id)}：${s.remainSec} 秒`).join('；'))
 const pageSize = ref(normalizePageSize(loadPref('download_page_size', 24)))
 const page = ref(1)
 
@@ -627,6 +810,9 @@ const backendNotice = computed(() => {
   return null
 })
 
+// 音源冷却：进页面订阅、离开退订（引用计数在服务里，多页同开也只轮询一次）。
+onMounted(() => sourceCooling.start())
+onUnmounted(() => sourceCooling.stop())
 onMounted(() => backendDownload.start())
 onUnmounted(() => backendDownload.stop())
 
@@ -700,7 +886,22 @@ const queueActions = computed(() => [
       : '先在左侧勾选已完成的歌曲，再点这里用当前音质重新下载',
   },
   { id: 'stopAll', label: '停止全部', short: '停止', icon: Square, danger: true, disabled: downloadManager.activeCount.value + downloadManager.pausedCount.value === 0, hint: '停掉正在下载与排队中的任务（已完成的不受影响）' },
-  { id: 'clearRecords', label: '清除记录', short: '清除', icon: Eraser, danger: true, disabled: terminalCount.value === 0, hint: `清除已完成 / 失败 / 已停止的 ${terminalCount.value} 条记录` },
+  {
+    id: 'clearRecords',
+    // 两步确认（2026-11-26）：第一次点把按钮变成「确定清除 N 条？」并变实心红，
+    // 5 秒内再点一次才真清。**不再用 window.confirm** —— 应用在飞牛面板 /
+    // 手机 WebView 里以 iframe 运行、没有 allow-modals 时 confirm 会被静默吞掉
+    // 直接返回 false，点一下什么都不会发生（用户原话：「清除记录按钮失效了」）。
+    label: clearArmed.value ? `确定清除 ${terminalCount.value} 条？` : '清除记录',
+    short: clearArmed.value ? '确定' : '清除',
+    icon: clearArmed.value ? Check : Eraser,
+    danger: !clearArmed.value,
+    armed: clearArmed.value,
+    disabled: terminalCount.value === 0,
+    hint: clearArmed.value
+      ? '再点一次就清除（5 秒内有效）'
+      : `清除已完成 / 失败 / 已停止的 ${terminalCount.value} 条记录`,
+  },
 ])
 
 /**
@@ -776,6 +977,31 @@ const allSelected = computed(() =>
   filteredTasks.value.length > 0 && filteredTasks.value.every(t => selected.value.has(t.id)))
 /** 全部任务里已结束的条数（决定「一键清除记录」显不显示 —— 没有可清的就不摆按钮） */
 const terminalCount = computed(() => downloadManager.tasks.value.filter(t => isTerminal(t.status)).length)
+
+/**
+ * 「清除记录」的两步确认状态（2026-11-26）。
+ *
+ * 为什么不用 `window.confirm`（原实现的写法，也是「按钮失效」的真正原因）：
+ * 应用在飞牛面板 / 手机 WebView 里是**以 iframe 运行**的，宿主不给 allow-modals 时
+ * 浏览器会把 `confirm()` 静默吞掉并直接返回 false —— 用户点一下，界面毫无反应，
+ * 看起来就像按钮坏了。同一台机器上 PushManager 的「一键清除」在 v2.37.1 就踩过一次
+ * 完全一样的坑，那边也是改成就地两步。
+ *
+ * 口径：第一次点只是「武装」（按钮变实心红 + 文案变成「确定清除 N 条？」），
+ * 5 秒内第二次点才真清；超时或点到别处自动解除，避免红色按钮一直挂着危危险险。
+ */
+const clearArmed = ref(false)
+let clearArmTimer = 0
+function armClear() {
+  clearArmed.value = true
+  clearTimeout(clearArmTimer)
+  clearArmTimer = setTimeout(() => { clearArmed.value = false }, 5000)
+}
+function disarmClear() {
+  clearArmed.value = false
+  clearTimeout(clearArmTimer)
+}
+onBeforeUnmount(() => clearTimeout(clearArmTimer))
 
 function toggleSelect(id) {
   const next = new Set(selected.value)
@@ -945,13 +1171,21 @@ async function runSelectionAction(key) {
 }
 
 /**
- * 一键清除记录。问一句 `confirm`：清记录不可撤销，而它与「清除选中」挨着放，
- * 误点一下就全没了 —— 确认是**界面**的责任（service 只管做）。
+ * 一键清除记录。**两步确认**（2026-11-26）：第一次点只武装，第二次才真清。
+ *
+ * 清记录不可撤销，而它与「清除选中」挨着放，误点一下就全没了 —— 确认是**界面**的责任
+ * （service 只管做）。但确认**不能**用 `window.confirm`：飞牛面板 / 手机 WebView 里
+ * 应用跑在 iframe 中，没有 allow-modals 时它会被静默吞掉并直接返回 false，
+ * 点一下界面毫无反应 —— 用户看到的就是「清除记录按钮失效了」（原话）。
  */
 async function clearAllRecords() {
   const n = terminalCount.value
   if (!n) return
-  if (!confirm(`确定清除 ${n} 条已结束的记录？（正在下载与排队中的不受影响）`)) return
+  if (!clearArmed.value) {
+    armClear()
+    return
+  }
+  disarmClear()
   await downloadManager.clearRecords()
   selected.value = new Set()
   notifyOk(`已清除 ${n} 条记录`)
@@ -1126,19 +1360,104 @@ function dedupeBySong(list) {
   return [...seen.values()].map(({ task, dup }) => (dup ? { ...task, dupCount: dup + 1 } : task))
 }
 
+// ── 正在下载行的「渠道 / 进度 / 预计时间」显示辅助（2026-11-26） ──
+function fmtBytes(n) {
+  const v = Number(n) || 0
+  if (v < 1024) return `${v} B`
+  if (v < 1024 * 1024) return `${(v / 1024).toFixed(0)} KB`
+  if (v < 1024 * 1024 * 1024) return `${(v / 1024 / 1024).toFixed(1)} MB`
+  return `${(v / 1024 / 1024 / 1024).toFixed(2)} GB`
+}
+
+// 后端上报的源 id：原生 wy/tx/kg/kw、洛雪 lx:<src>、外挂池 mg/bi/bq…
+// 洛雪要带出来是哪个脚本源 —— 只说「洛雪」等于什么也没说，用户排障时
+// 想知道的是「哪个脚本在拖后腿」。
+function sourceLabelOf(id) {
+  if (!id) return ''
+  if (id.startsWith('lx:')) {
+    const src = id.slice(3)
+    return `洛雪 · ${platformName(src) || src.toUpperCase()}`
+  }
+  return platformName(id) || id.toUpperCase()
+}
+
 // 已保存文件的扩展名描述容器，请求音质仍单独显示。
 function taskFormat(task) {
   const extension = task.path?.match(/\.([a-z0-9]+)$/i)?.[1]
   return (task.actualFormat || extension || '').toUpperCase()
 }
 
+function activeChannel(task) {
+  const src = task?.progress?.source
+  if (src) return sourceLabelOf(src)
+  // 还没有进度上报时退回「已解析出的音源」（成功后才有的字段），
+  // 拿不到就是空 —— 不要编一个平台名出来。
+  return task?.resolvedSource ? platformName(task.resolvedSource) : ''
+}
+
+function progressPercent(task) {
+  const p = task?.progress
+  if (!p || !p.total) return null
+  const pct = p.percent || Math.round((p.done / p.total) * 100)
+  return Math.max(0, Math.min(100, Math.round(pct)))
+}
+
+function downloadedText(task) {
+  const p = task?.progress
+  if (!p || !p.done) return ''
+  return p.total ? `${fmtBytes(p.done)} / ${fmtBytes(p.total)}` : fmtBytes(p.done)
+}
+
+function speedText(task) {
+  const s = Number(task?.progress?.speedBps || 0)
+  return s > 0 ? `${fmtBytes(s)}/s` : ''
+}
+
+function etaText(task) {
+  const sec = Number(task?.progress?.etaSec || 0)
+  if (!(sec > 0)) return ''
+  if (sec < 60) return `${sec} 秒`
+  const m = Math.floor(sec / 60)
+  const rest = sec % 60
+  if (m < 60) return rest ? `${m} 分 ${rest} 秒` : `${m} 分`
+  return `${Math.floor(m / 60)} 小时 ${m % 60} 分`
+}
+
 const filteredTasks = computed(() => {
   const list = downloadManager.tasks.value
-  // 2026-10-26 用户口径：下载队列「新的在最上方」。tasks 仍保持后端到达顺序
-  // （那才是实际执行顺序，别动），这里只改**显示**排序：按加入时间倒序，
-  // 同批加入（addedAt 相同）的保持原相对顺序 —— 整单批量下载不会乱跳。
+  // 2026-11-26 用户口径：「按下载顺序排列——正在下载的排在最前，下一首待下载的
+  // 紧随其后，其余按顺序依次排列。」
+  //
+  // 于是从「纯按加入时间倒序」改成**先按状态分组、组内按执行顺序**：
+  //   downloading（正在下）→ pending（按 queue_pos 升序，1 = 下一个被领走的）
+  //   → paused（被单独暂停的，仍排在队里但不会动）→ 终态（success/failed/stopped，
+  //   这些已经不在执行序列里了，按完成时间/加入时间倒序，新的在上）。
+  // queue_pos 由后端 List() 现算，前端不猜 —— 猜错就会出现「显示下一个是 A，
+  // 实际先下 B」。
+  const RANK = { downloading: 0, pending: 1, paused: 2, stopped: 3, failed: 4, success: 5 }
   const order = list.map((t, i) => ({ t, i }))
-    .sort((a, b) => ((b.t.addedAt || 0) - (a.t.addedAt || 0)) || (a.i - b.i))
+    .sort((a, b) => {
+      const ra = RANK[a.t.status] ?? 9
+      const rb = RANK[b.t.status] ?? 9
+      if (ra !== rb) return ra - rb
+      if (ra === 1) {
+        // 排队中的：严格按执行顺序。拿不到 queue_pos（老后端/占位任务）的排最后。
+        const pa = a.t.queuePos || Number.MAX_SAFE_INTEGER
+        const pb = b.t.queuePos || Number.MAX_SAFE_INTEGER
+        if (pa !== pb) return pa - pb
+      } else if (ra === 0) {
+        // 正在下的理论上只有一条；真有多条（并发）时先跑完的是最旧的。
+        const da = a.t.addedAt || 0
+        const db = b.t.addedAt || 0
+        if (da !== db) return da - db
+      } else {
+        // 终态与暂停：新的在上（沿用旧口径，用户习惯了「刚失败的就在上面」）。
+        const da = a.t.addedAt || 0
+        const db = b.t.addedAt || 0
+        if (da !== db) return db - da
+      }
+      return a.i - b.i
+    })
     .map((x) => x.t)
   if (currentFilter.value === 'downloading') {
     return order.filter(t => t.status === 'pending' || t.status === 'downloading')
@@ -1182,6 +1501,8 @@ watch([() => filteredTasks.value.length, pageSize], () => {
 </script>
 
 <style scoped>
+/* 依据内容区而非视口切换，侧栏与抽屉中也保留足够空间。 */
+.ys-download-toolbar { container-type: inline-size; }
 .download-task-list { container: download-tasks / inline-size; }
 .download-task {
   display: grid;
@@ -1241,8 +1562,26 @@ watch([() => filteredTasks.value.length, pageSize], () => {
   .download-task__actions { min-width: 90px; justify-content: flex-end; }
 }
 
-/* 依据内容区而非视口切换，侧栏与抽屉中也保留足够空间。 */
-.ys-download-toolbar { container-type: inline-size; }
+/*
+  页面用法（bounded）下，列表区按视口封顶，让「列表自己滚」这件事真的成立。
+
+  2026-11-26 实测（1280×813）：不封顶时 23 条任务把卡片撑到 2944px，滚的是整页
+  3064px，分页条与工具条被顶到最下面 —— 用户原话「列表太长了，看不到底部」。
+
+  高度口径（2026-11-26 第二次修正，用户追问「整页高度是固定值吗」）：
+  原来写的是 calc(100dvh - 21.25rem) —— 那个 21.25rem 是照着某一刻的头部开销
+  量出来的**魔法数**，窗口一变（窄屏折行、浏览器外框、飞牛面板内嵌）就对不上：
+  要么列表被压得太矮、要么整页仍外滚，底部照旧看不见。
+
+  现在改成纯按视口比例取，不再依赖任何「头部开销」常量：
+    62dvh  —— 列表最多占窗口高度的 62%，剩下的 38% 天然留给工具栏 / 分页条 /
+              底部播放条与标签栏，窗口多高都成立；
+    44rem  —— 大屏上限，避免 4K 下一条任务占满整屏；
+    240px  —— 兜底：横放手机 / 小窗口里宁可内滚，也不要把列表压成一条缝。
+  用 dvh 不用 vh：手机浏览器地址栏收起时 vh 取最大视口，底部会被切掉一截。
+*/
+/* 兜底：JS 没算出来（首帧、SSR）时按视口比例先给一个，别让列表撑破页面。 */
+.ys-queue-list { max-height: max(240px, 55dvh); }
 .ys-download-action { min-width: 32px; min-height: 32px; }
 .ys-download-action__full,
 .ys-download-action__short { display: none; }

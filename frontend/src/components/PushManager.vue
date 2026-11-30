@@ -239,7 +239,8 @@
           <div v-else class="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div
             v-for="row in subscriptions" :key="row.key"
-            class="flex cursor-pointer flex-col rounded-[var(--ys-radius-block)] border bg-white p-4 transition-colors"
+            :id="`subscription-${row.key}`"
+            class="flex scroll-mt-4 cursor-pointer flex-col rounded-[var(--ys-radius-block)] border bg-white p-4 transition-colors"
             :class="[
               subSelected.has(row.key) ? 'border-[var(--ys-accent)] bg-[var(--ys-accent-soft)]/40' : 'border-[var(--ys-border)]',
               subSelectMode ? '' : 'hover:border-[var(--ys-line-strong)]',
@@ -290,9 +291,7 @@
             <p class="mt-2 truncate text-[11px] text-[var(--ys-text-aux)]" :title="rowSummary(row)">{{ rowSummary(row, false) }}</p>
 
             <!--
-              能力位：**可点的开关标签**。开着的染强调色 + 圆点，没开的灰字划线。
-              2026-11-01 用户：「订阅更新里下载到本地曲库，按钮怎么划线没法点击」——
-              之前这两颗是只读标签，划线像是「坏了」而不是「关着」，点也没反应。
+              能力位是可点的开关。强调色圆点表示开启，灰色圆点表示关闭。
               现在点一下就切这个能力位（关着 → 开启；开着 → 停止），
               与新建订阅时那两颗药丸同一个语义：「停止」两侧一起停，见 subscribe.js setCapability。
               `hasDownload` / `hasFnos` 为 false 表示这条订阅压根没有那一侧的任务（勾着也没用），
@@ -304,7 +303,7 @@
                 class="ys-press inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] transition-colors disabled:cursor-not-allowed disabled:opacity-50"
                 :class="row.download
                   ? 'bg-[var(--ys-accent-soft)] text-[var(--ys-accent)] hover:brightness-95'
-                  : 'bg-[var(--ys-surface-sunken)] text-[var(--ys-text-aux)] line-through hover:no-underline hover:text-[var(--ys-text-muted)]'"
+                  : 'bg-[var(--ys-surface-sunken)] text-[var(--ys-text-muted)] hover:text-[var(--ys-text)]'"
                 :disabled="!!busyKey || runAllBusy || (!row.hasDownload && !canCreateFromRow(row))"
                 :title="capToggleTitle(row, 'download')"
                 :aria-pressed="!!row.download"
@@ -318,7 +317,7 @@
                 class="ys-press inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] transition-colors disabled:cursor-not-allowed disabled:opacity-50"
                 :class="row.fnos
                   ? 'bg-emerald-50 text-emerald-600 hover:brightness-95'
-                  : 'bg-[var(--ys-surface-sunken)] text-[var(--ys-text-aux)] line-through hover:no-underline hover:text-[var(--ys-text-muted)]'"
+                  : 'bg-[var(--ys-surface-sunken)] text-[var(--ys-text-muted)] hover:text-[var(--ys-text)]'"
                 :disabled="!!busyKey || runAllBusy || (!row.hasFnos && !canCreateFromRow(row))"
                 :title="capToggleTitle(row, 'fnos')"
                 :aria-pressed="!!row.fnos"
@@ -442,7 +441,7 @@
                     ? '飞牛音乐未连接，先到「账号连接」登录'
                     : (!row.hasFnos && !canCreateFromRow(row)
                       ? row.blockReason || '这个来源缺少歌单链接或 ID，暂时建不了推送任务'
-                      : '勾上并保存：把曲库里匹配上的曲目同步进飞牛歌单')"
+                      : '勾上并保存：已有歌曲引用曲库文件，其他可播歌曲写入在线条目')"
                   @click="editForm.wantFnos = !editForm.wantFnos"
                 >
                   <Check v-if="editForm.wantFnos" class="h-3 w-3" />
@@ -536,96 +535,110 @@
           </div>
         </div>
 
-        <!--
-          飞牛同步历史：低频查看，放列表下方（原来在「推送歌单」页里独占一块）。
-          多选与一键清除（用户 2026-10-07 指令「任务状态的几个页面中增加多选或者
-          一键清除记录按钮」）—— 它也是任务状态的一页。
-        -->
-        <div v-if="pushRuns.length" class="overflow-hidden rounded-xl border border-[var(--ys-border)] bg-white">
-          <div class="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-[var(--ys-border)] px-4 py-3">
-            <h3 class="text-sm font-semibold text-gray-800">飞牛同步历史</h3>
-            <span class="text-[11px] text-gray-500">最近 {{ pushRuns.length }} 条</span>
-            <!-- 批量按钮固定在卡片右上（与订阅列表的「删除」同一个位置习惯） -->
-            <div class="ml-auto flex flex-wrap items-center gap-1.5">
-              <button
-                v-if="pushRunSelected.size"
-                :disabled="clearingRuns"
-                @click="clearArm === 'sel' ? clearPushRuns(Array.from(pushRunSelected)) : armClear('sel')"
-                class="rounded-lg px-2.5 py-1 text-[11px] font-bold transition-colors disabled:opacity-50"
-                :class="clearArm === 'sel'
-                  ? 'bg-rose-600 text-white hover:bg-rose-700'
-                  : 'bg-rose-50 text-rose-600 hover:bg-rose-100'"
-              >{{ clearArm === 'sel' ? `确定清除选中的 ${pushRunSelected.size} 条？` : `清除选中（${pushRunSelected.size}）` }}</button>
-              <button
-                :disabled="clearingRuns"
-                @click="clearArm === 'all' ? clearPushRuns([]) : armClear('all')"
-                class="rounded-lg px-2.5 py-1 text-[11px] font-bold transition-colors disabled:opacity-50"
-                :class="clearArm === 'all'
-                  ? 'bg-rose-600 text-white hover:bg-rose-700'
-                  : 'text-gray-500 hover:bg-[var(--ys-surface-hover)] hover:text-gray-600'"
-                :title="clearArm === 'all' ? '再点一次就清除，5 秒内不点会自动取消' : '清除全部同步历史（不动订阅任务本身）'"
-              >{{ clearingRuns ? '清除中…' : clearArm === 'all' ? `确定清除全部 ${pushRuns.length} 条？` : '一键清除记录' }}</button>
-            </div>
-          </div>
-          <!--
-            用户 2026-10-25：「飞牛同步历史，列表多选样式修改为全局统一的多选样式。」
-            全局统一的那套写法在 TidyView.vue（歌名修复的修复记录行、缺歌词的表格）：
-            **勾选框在行首 + 单独一条「全选行」（全选 / 共 N 条 / 已勾 N 条）+
-            批量按钮在卡片右上 + 选中行有底色、未选中行 hover 有浅底**。
-            所以这里把原来挤在标题行的全选标签挪下来单独成行，行也改成圆角可点行
-            —— 点一行就等于勾这一行（和上面订阅卡片的整卡点击一致）。
-          -->
-          <div class="flex flex-wrap items-center gap-3 border-b border-gray-50 px-4 py-2 text-[11px] text-gray-500">
-            <label class="flex cursor-pointer select-none items-center gap-1.5">
-              <input
-                type="checkbox"
-                class="h-3.5 w-3.5"
-                :checked="allPushRunsSelected"
-                @change="toggleAllPushRuns"
-              />
-              <span>全选</span>
-            </label>
-            <span>共 {{ pushRuns.length }} 条</span>
-            <span v-if="pushRunSelected.size">已勾 {{ pushRunSelected.size }} 条</span>
-            <button
-              v-if="pushRunSelected.size"
-              class="ml-auto text-[11px] text-gray-500 transition-colors hover:text-gray-600"
-              @click="pushRunSelected = new Set()"
-            >取消选择</button>
-          </div>
-          <!--
-            卡片行而不是表格（2026-10-08 实测：5 列 `<table>` 在 390px 手机视口下宽 **596px**，
-            把「结果」那列整个推出屏幕 —— 横向滚动的表在手机上没人会去滑）。
-            卡片行是**换行**而不是溢出：窄屏时时间与状态掉到第二行。
-          -->
-          <div class="max-h-[260px] space-y-1 overflow-y-auto p-2">
-            <!-- 行 = 圆角可点行：点整行勾选/取消（勾选框只是它的可见状态），与上面订阅卡片一致 -->
-            <div
-              v-for="r in pushRuns" :key="r.id"
-              class="flex cursor-pointer items-start gap-2 rounded-[8px] px-2 py-1.5 transition-colors"
-              :class="pushRunSelected.has(r.id) ? 'bg-emerald-50/70' : 'hover:bg-[var(--ys-surface-hover)]'"
-              @click="togglePushRunSelect(r.id)"
-            >
-              <input type="checkbox" class="mt-0.5 h-3.5 w-3.5 shrink-0" :checked="pushRunSelected.has(r.id)"
-                @click.stop
-                @change="togglePushRunSelect(r.id)" />
-              <div class="min-w-0 flex-1">
-                <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                  <span class="min-w-0 truncate text-[12px] font-medium text-gray-700">{{ r.task_name }}</span>
-                  <span
-                    class="shrink-0 rounded-full px-1.5 py-0.5 text-[10px]"
-                    :class="r.status === 'success' ? 'bg-emerald-50 text-emerald-600' : 'bg-rose-50 text-rose-600'"
-                  >{{ r.status === 'success' ? '成功' : '失败' }}</span>
-                  <span class="shrink-0 text-[10px] text-gray-500">{{ String(r.started_at || '').replace('T', ' ') }}</span>
-                </div>
-                <div v-if="r.error" class="mt-0.5 truncate text-[11px] text-rose-500" :title="r.error">{{ r.error }}</div>
-                <div v-else-if="r.result" class="mt-0.5 text-[11px] text-gray-500">
-                  匹配 {{ r.result.matched }}/{{ r.result.total }}，新增 {{ r.result.added }}
-                </div>
+        <section id="push-run-history" class="scroll-mt-4 overflow-hidden rounded-xl border border-[var(--ys-border)] bg-white" aria-labelledby="push-history-title">
+          <div class="border-b border-[var(--ys-border)] px-4 py-2 sm:px-5">
+            <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5">
+              <div class="flex min-w-0 flex-wrap items-baseline gap-x-2">
+                <h3 id="push-history-title" class="text-sm font-semibold text-[var(--ys-text)]">飞牛同步历史</h3>
+                <span v-if="pushRuns.length" class="text-xs text-[var(--ys-text-muted)]">最近 {{ pushRuns.length }} 次</span>
+              </div>
+              <div v-if="pushRuns.length" class="flex flex-wrap items-center gap-1">
+                <button
+                  v-if="pushRunAttentionCount || pushRunOnlyAttention"
+                  class="min-h-10 rounded-lg px-2.5 text-xs font-medium"
+                  :class="pushRunOnlyAttention ? 'bg-amber-100 text-amber-900' : 'text-amber-800 hover:bg-amber-50'"
+                  :aria-pressed="pushRunOnlyAttention"
+                  @click="setPushRunFilter(!pushRunOnlyAttention)"
+                >仅看需关注（{{ pushRunAttentionCount }}）</button>
+                <button
+                  class="min-h-10 rounded-lg px-2.5 text-xs text-[var(--ys-text-muted)] hover:bg-[var(--ys-surface-hover)] disabled:opacity-50"
+                  :disabled="clearingRuns"
+                  :aria-expanded="pushRunManage"
+                  @click="togglePushRunManage"
+                >{{ pushRunManage ? '完成管理' : '管理记录' }}</button>
               </div>
             </div>
+            <div v-if="pushRunManage" class="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-[var(--ys-border)] pt-1 text-xs text-[var(--ys-text-muted)]">
+              <label class="flex min-h-10 cursor-pointer items-center gap-2">
+                <input type="checkbox" class="h-4 w-4" :checked="allPushRunsSelected" :indeterminate="pushRunSelected.size > 0 && !allPushRunsSelected" :disabled="clearingRuns || !visiblePushRuns.length" @change="toggleAllPushRuns" />
+                全选当前列表
+              </label>
+              <span v-if="pushRunSelected.size">已选 {{ pushRunSelected.size }} 条</span>
+              <div class="flex flex-wrap items-center gap-1 sm:ml-auto">
+                <button
+                  v-if="pushRunSelected.size"
+                  :disabled="clearingRuns"
+                  class="min-h-10 rounded-lg px-2.5 font-medium disabled:opacity-50"
+                  :class="clearArm === 'sel' ? 'bg-rose-600 text-white' : 'text-rose-700 hover:bg-rose-50'"
+                  @click="clearArm === 'sel' ? clearPushRuns(Array.from(pushRunSelected)) : armClear('sel')"
+                >{{ clearArm === 'sel' ? `确认清除 ${pushRunSelected.size} 条？` : `清除选中（${pushRunSelected.size}）` }}</button>
+                <button
+                  :disabled="clearingRuns"
+                  class="min-h-10 rounded-lg px-2.5 font-medium disabled:opacity-50"
+                  :class="clearArm === 'all' ? 'bg-rose-600 text-white' : 'text-rose-700 hover:bg-rose-50'"
+                  @click="clearArm === 'all' ? clearPushRuns([]) : armClear('all')"
+                >{{ clearingRuns ? '清除中…' : clearArm === 'all' ? '确认清除全部历史？' : '清除全部' }}</button>
+              </div>
+              <p v-if="clearArm === 'all'" class="w-full pb-1 text-rose-700">将清除所有同步记录，含当前列表未显示的记录。</p>
+            </div>
           </div>
-        </div>
+          <p v-if="!pushRuns.length" class="px-5 py-6 text-center text-xs text-[var(--ys-text-muted)]">执行「同步到飞牛歌单」后，这里会显示时间和结果。</p>
+          <p v-else-if="!visiblePushRuns.length" class="px-5 py-6 text-center text-xs text-[var(--ys-text-muted)]">最近 {{ pushRuns.length }} 次没有需要关注的记录。</p>
+          <div v-else class="max-h-[min(260px,45dvh)] divide-y divide-[var(--ys-border)] overflow-y-auto">
+            <article
+              v-for="r in visiblePushRuns" :key="r.id"
+              class="flex items-start gap-2.5 px-4 py-3 sm:px-5"
+              :class="pushRunManage && (pushRunSelected.has(r.id) ? 'cursor-pointer bg-[var(--ys-accent-soft)]' : 'cursor-pointer hover:bg-[var(--ys-surface-hover)]')"
+              @click="onPushRunClick(r, $event)"
+            >
+              <input
+                v-if="pushRunManage" type="checkbox" class="mt-0.5 h-4 w-4 shrink-0"
+                :checked="pushRunSelected.has(r.id)" :disabled="clearingRuns" :aria-label="`选择 ${r.name} ${r.time.text} 的记录`"
+                @click.stop @change="togglePushRunSelect(r.id)"
+              />
+              <div class="min-w-0 flex-1">
+                <div class="flex flex-wrap items-center gap-x-2 gap-y-1.5">
+                  <h4 class="min-w-0 text-[13px] font-semibold text-[var(--ys-text)] [overflow-wrap:anywhere]">{{ r.name }}</h4>
+                  <span class="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium" :class="pushRunToneClass(r.tone)">{{ r.status }}</span>
+                  <div class="flex w-full flex-wrap items-center gap-x-2 text-xs text-[var(--ys-text-muted)] sm:ml-auto sm:w-auto">
+                    <time v-if="r.time.datetime" class="tabular-nums" :datetime="r.time.datetime" :title="r.time.exact">{{ r.time.text }}</time>
+                    <span v-else>时间未知</span>
+                    <span v-if="r.trigger">· {{ r.trigger }}</span>
+                  </div>
+                </div>
+                <p class="mt-1.5 text-[13px] leading-relaxed [overflow-wrap:anywhere]" :class="r.tone === 'failed' ? 'text-rose-700' : 'text-[var(--ys-text-secondary)]'">{{ r.summary }}</p>
+                <div v-if="r.action || r.attention && subscriptionForRun(r) || r.details.length || r.warnings.length || r.unmatched.length" class="mt-0.5 flex flex-wrap items-center gap-x-4">
+                  <button
+                    v-if="r.action"
+                    class="min-h-9 text-xs font-medium text-[var(--ys-accent-strong)] hover:underline"
+                    @click.stop="navigateTo(r.action.view, r.action.segment)"
+                  >{{ r.action.label }}</button>
+                  <button
+                    v-else-if="r.attention && subscriptionForRun(r)"
+                    class="min-h-9 text-xs font-medium text-[var(--ys-accent-strong)] hover:underline"
+                    @click.stop="openRunSubscription(r)"
+                  >查看订阅</button>
+                  <button
+                    v-if="r.details.length || r.warnings.length || r.unmatched.length"
+                    class="min-h-9 text-xs text-[var(--ys-text-muted)] hover:underline"
+                    :aria-expanded="expandedRunId === r.id"
+                    @click.stop="expandedRunId = expandedRunId === r.id ? '' : r.id"
+                  >{{ expandedRunId === r.id ? '收起详情' : '查看详情' }}</button>
+                </div>
+                <div v-if="expandedRunId === r.id" class="mt-1 space-y-2 rounded-lg bg-[var(--ys-surface-sunken)] px-3 py-2.5 text-xs leading-relaxed [overflow-wrap:anywhere]" @click.stop>
+                  <p v-for="warning in r.warnings" :key="warning" class="text-amber-800">{{ warning }}</p>
+                  <ul v-if="r.unmatched.length" class="list-disc space-y-1 pl-4 text-[var(--ys-text-secondary)]">
+                    <li v-for="(item, i) in r.unmatched.slice(0, 5)" :key="i">{{ [item.name || '未命名曲目', item.artist, item.reason].filter(Boolean).join(' · ') }}</li>
+                    <li v-if="r.unmatched.length > 5" class="text-[var(--ys-text-muted)]">另有 {{ r.unmatched.length - 5 }} 首未匹配</li>
+                  </ul>
+                  <div v-if="r.details.length" class="flex flex-wrap gap-x-4 gap-y-1 text-[var(--ys-text-muted)]">
+                    <span v-for="detail in r.details" :key="detail">{{ detail }}</span>
+                  </div>
+                </div>
+              </div>
+            </article>
+          </div>
+        </section>
 
     <Teleport to="body">
       <div v-if="showCreate" class="fixed inset-0 z-50 flex items-center justify-center bg-black/45 p-4" @click.self="showCreate = false">
@@ -729,7 +742,7 @@
                     同步到飞牛歌单
                   </button>
                   <span class="pt-1.5 text-[11px] leading-relaxed text-gray-500">
-                    {{ fnosConnected ? '把曲库里匹配上的曲目写进飞牛音乐歌单，缺的可以补下载' : '飞牛音乐未连接，先到「账号连接」登录' }}
+                    {{ fnosConnected ? '已有歌曲引用曲库文件，其他可播歌曲写入在线条目。自动下载由「下载到本地曲库」控制。' : '飞牛音乐未连接，先到「账号连接」登录' }}
                   </span>
                 </div>
               </div>
@@ -765,8 +778,9 @@
  * 拆分的动机：补下载/自动同步以前绑在 LibraryManager 的组件生命周期上，
  * 页面一关引擎就停 —— 现在引擎独立，这个页面开不开都在追新。
  */
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Check, Download, Send, Trash2 } from 'lucide-vue-next'
+import { summarizePushRun } from '../services/pushRunSummary'
 import PageShell from './PageShell.vue'
 import InlineNotice from './InlineNotice.vue'
 import { PushAPI, MonitorAPI } from '../api/client'
@@ -1079,7 +1093,7 @@ function capToggleTitle(row, which) {
     if (canCreateFromRow(row)) {
       return which === 'download'
         ? `点一下开启：给这条订阅补建「下载」，之后每轮发现的新歌自动下到本地曲库（立刻就能用，不用删掉重建）`
-        : `点一下开启：给这条订阅补建「同步到飞牛歌单」，之后匹配上的曲目会自动进飞牛歌单`
+        : `点一下开启：给这条订阅补建同步任务，已有歌曲引用曲库文件，其他可播歌曲写入在线条目`
     }
     return which === 'download'
       ? `${label}：这条订阅没有下载任务，无法在这里开启。删掉后到「新建订阅」里勾上它`
@@ -1091,7 +1105,7 @@ function capToggleTitle(row, which) {
   }
   return which === 'download'
     ? `点一下开启：每轮发现的新歌自动下到本地曲库（音质与每次数量在「设置」里改）`
-    : `点一下开启：把曲库里匹配上的曲目同步进飞牛歌单`
+    : `点一下开启：已有歌曲引用曲库文件，其他可播歌曲写入在线条目`
 }
 
 /** 这条订阅还能不能「从界面上再建出缺的那一侧」（来源认得出 + 拿得到链接或 id） */
@@ -1208,8 +1222,7 @@ function toggleExpand(row) {
 
 /** 引擎的 saveRowSettings 要 (row, 表单值)；保存成功后收起这一行 */
 async function onSaveSettings(row) {
-  // 先落两件事：① 新建缺失的一侧（原来没有任务时，用户在这里勾上也该能建出来）；
-  // ② 切换已有的一侧的开/关。都成功后才保存音质/间隔等字段。
+  // 先创建缺失且勾选的一侧，再保存各侧的开关与设置。
   const wantD = !!editForm.value.wantDownload
   const wantF = !!editForm.value.wantFnos
   if (!wantD && !wantF) {
@@ -1219,14 +1232,10 @@ async function onSaveSettings(row) {
   if (!row.hasDownload && wantD) {
     const r = await createMissingCapability(row, 'download')
     if (!r) return
-  } else if (row.hasDownload && wantD !== !!row.download) {
-    await setCapability(row, 'download', wantD)
   }
   if (!row.hasFnos && wantF) {
     const r = await createMissingCapability(row, 'fnos')
     if (!r) return
-  } else if (row.hasFnos && wantF !== !!row.fnos) {
-    await setCapability(row, 'fnos', wantF)
   }
   const ok = await saveRowSettings(row, editForm.value)
   if (ok) expandedKey.value = ''
@@ -1450,23 +1459,66 @@ async function createAccountSubscription() {
   }
 }
 
-// ── 飞牛同步历史（多选 + 清除；confirm 在调用方，引擎只管删）──
+// ── 飞牛同步历史：先读结果，管理动作按需出现 ──
+const pushRunViews = computed(() => pushRuns.value.map(summarizePushRun))
+const pushRunAttentionCount = computed(() => pushRunViews.value.filter((r) => r.attention).length)
+const pushRunOnlyAttention = ref(false)
+const visiblePushRuns = computed(() => pushRunOnlyAttention.value
+  ? pushRunViews.value.filter((r) => r.attention) : pushRunViews.value)
+const expandedRunId = ref('')
+const pushRunManage = ref(false)
 const pushRunSelected = ref(new Set())
 const allPushRunsSelected = computed(() =>
-  pushRuns.value.length > 0 && pushRuns.value.every((r) => pushRunSelected.value.has(r.id)))
+  visiblePushRuns.value.length > 0 && visiblePushRuns.value.every((r) => pushRunSelected.value.has(r.id)))
 
+function pushRunToneClass(tone) {
+  return tone === 'failed' ? 'bg-rose-50 text-rose-700'
+    : tone === 'warning' ? 'bg-amber-50 text-amber-800' : 'bg-green-100 text-green-800'
+}
+function setPushRunFilter(onlyAttention) {
+  pushRunOnlyAttention.value = onlyAttention
+  // 切换筛选时清除选中，避免删除当前列表不可见的记录。
+  setPushRunSelection(new Set())
+}
+function togglePushRunManage() {
+  pushRunManage.value = !pushRunManage.value
+  setPushRunSelection(new Set())
+}
+function setPushRunSelection(ids) {
+  pushRunSelected.value = ids
+  resetClearArm()
+}
 function togglePushRunSelect(id) {
   const next = new Set(pushRunSelected.value)
   if (next.has(id)) next.delete(id)
   else next.add(id)
-  pushRunSelected.value = next
+  setPushRunSelection(next)
 }
-
 function toggleAllPushRuns() {
-  pushRunSelected.value = allPushRunsSelected.value
-    ? new Set()
-    : new Set(pushRuns.value.map((r) => r.id))
+  setPushRunSelection(allPushRunsSelected.value
+    ? new Set() : new Set(visiblePushRuns.value.map((r) => r.id)))
 }
+function onPushRunClick(run, event) {
+  if (!pushRunManage.value || clearingRuns.value || event.target?.closest?.('button, input, label, a')) return
+  togglePushRunSelect(run.id)
+}
+function subscriptionForRun(run) {
+  return subscriptions.value.find((row) => row.tasks.some((task) => String(task.id) === run.taskId))
+}
+async function openRunSubscription(run) {
+  const row = subscriptionForRun(run)
+  if (!row) { flashWarn('这条订阅已不存在，历史记录仍然保留'); return }
+  if (expandedKey.value !== row.key) toggleExpand(row)
+  await nextTick()
+  document.getElementById(`subscription-${row.key}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+}
+watch(visiblePushRuns, (runs) => {
+  const ids = new Set(runs.map((r) => r.id))
+  const selected = new Set([...pushRunSelected.value].filter((id) => ids.has(id)))
+  if (selected.size !== pushRunSelected.value.size) setPushRunSelection(selected)
+  if (expandedRunId.value && !ids.has(expandedRunId.value)) expandedRunId.value = ''
+  if (!pushRuns.value.length && pushRunManage.value) togglePushRunManage()
+})
 
 /**
  * 清除同步历史（用户 2026-10-25：「修复一键清除记录按钮」）。
@@ -1494,17 +1546,18 @@ const clearingRuns = ref(false)
  * 应用在飞牛面板/手机 WebView 里以 iframe 运行，没有 allow-modals 时
  * window.confirm 会被静默吞掉并直接返回 false —— 点一下什么都不会发生，
  * 看着就是「按钮坏了」。全站其它地方（如日志清空）早就换成两步确认了，
- * 这里补上：第一次点把按钮改成「确定清除全部 N 条？」（玫瑰色，5 秒后自动还原），
- * 第二次点才真删。
+ * 第一次点进入确认状态，5 秒后自动还原。第二次点才清除。
  */
 const clearArm = ref('')       // '' | 'all' | 'sel'
 let clearArmTimer = 0
-function armClear(scope) {
-  clearArm.value = clearArm.value === scope ? '' : scope
+function resetClearArm() {
+  clearArm.value = ''
   clearTimeout(clearArmTimer)
-  if (clearArm.value) {
-    clearArmTimer = setTimeout(() => { clearArm.value = '' }, 5000)
-  }
+}
+function armClear(scope) {
+  resetClearArm()
+  clearArm.value = scope
+  clearArmTimer = setTimeout(resetClearArm, 5000)
 }
 
 async function clearPushRuns(ids) {
@@ -1512,8 +1565,7 @@ async function clearPushRuns(ids) {
   const list = (ids || []).map((v) => String(v))
   const total = pushRuns.value.length
   const n = list.length
-  clearArm.value = ''
-  clearTimeout(clearArmTimer)
+  resetClearArm()
   if (!n && !total) { flashWarn('没有可清除的同步历史'); return }
 
   clearingRuns.value = true
@@ -1521,7 +1573,9 @@ async function clearPushRuns(ids) {
     const res = await PushAPI.clearRuns(list)
     const removed = Number(res?.data?.removed ?? 0) || 0
     pushRunSelected.value = new Set()
+    expandedRunId.value = ''
     await loadPushRuns()
+    if (!pushRuns.value.length) pushRunManage.value = false
     if (removed > 0) flashOk(`已清除 ${removed} 条同步历史`)
     else flashWarn('后端没有删除任何记录 —— 列表可能已被清空，已刷新')
   } catch (e) {
@@ -1536,4 +1590,5 @@ onMounted(() => {
   // 引擎的 start() 由 App.vue 常驻调用；这里只补历史列表（辅助信息，轻拉一次）
   loadPushRuns()
 })
+onBeforeUnmount(() => clearTimeout(clearArmTimer))
 </script>

@@ -247,6 +247,8 @@ function mapBackendItem(item) {
     resolvedQuality: item.actualQuality || '',
     resolvedSource: item.source || '',
     resolvedSourceDetail: item.sourceDetail || '',
+    queuePos: item.queuePos || 0,
+    progress: item.progress || null,
     path: item.path || '',
     size: item.size || 0,
     // addedAt 一律存**毫秒**。后端给的是秒（queue.go 的 now() = time.Now().Unix()），

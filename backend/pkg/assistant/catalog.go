@@ -218,6 +218,18 @@ func Catalog() []*Capability {
 			},
 		},
 		{
+			Name:     "download_diagnostics",
+			Method:   http.MethodGet,
+			Path:     "/api/download/backend/status",
+			Summary:  "诊断后台下载：查看队列暂停、订阅接管、当前下载源和音源冷却。问「后台下载为什么没跑」「哪些音源冷却」时使用。",
+			Exposure: ExposureAuto,
+			Risk:     RiskRead,
+			Params:   "无参数。只读取状态，不会恢复队列或修改音源。",
+			Build: func(args map[string]any) (*http.Request, error) {
+				return buildRequest(http.MethodGet, "/api/download/backend/status", nil, nil)
+			},
+		},
+		{
 			Name:     "logs_recent",
 			Method:   http.MethodGet,
 			Path:     "/api/logs",

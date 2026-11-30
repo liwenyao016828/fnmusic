@@ -277,6 +277,15 @@ export const ChartInjectAPI = {
   saveChartSizes: (per) => api.post('/config', { chart_sizes_overwrite: per || {} }).then(res => res.data),
 }
 
+// 每日推荐预构建（2026-11-25）
+//
+// 为什么不走 ConfigAPI：那一条只落盘，不会让常驻循环重排定时器 ——
+// 用户改了钟点却要等重启才生效，界面上看起来「存了但没反应」。
+export const DailyPrebuildAPI = {
+  get: () => api.get('/daily/prebuild').then(res => res.data),
+  save: (patch) => api.post('/daily/prebuild', patch).then(res => res.data),
+}
+
 // ── 替换音质（后端 pkg/intercept/quality.go，需求 m02757/m02848）──
 //
 // 契约（后端已定死，改字段先过后端）：
@@ -324,6 +333,13 @@ export const QualityAPI = {
     save: (patch) => api.post('/quality/auto-upgrade', patch).then(res => res.data),
     run: (now = false) => api.post('/quality/auto-upgrade/run', { now }, { timeout: 180000 }).then(res => res.data),
   },
+}
+
+// Live 替换：只读扫描，再用平台原唱标注核验候选，确认后备份并替换。
+export const LiveReplaceAPI = {
+  scan: (dir = '') => api.post('/library/live/scan', { dir }, { timeout: 55000 }).then(res => res.data),
+  candidates: (path) => api.post('/library/live/candidates', { path }, { timeout: 35000 }).then(res => res.data),
+  replace: (req) => api.post('/library/live/replace', req, { timeout: 600000 }).then(res => res.data),
 }
 
 // 歌曲修复（v2.35.0）：找坏文件 + 用搜索挑中的候选版本原地替换。
@@ -428,7 +444,7 @@ export const SearchAPI = {
   // budgetMs 也是 opt-in：传了就告诉后端「最多等这么久」，到点它把**已经回来**的
   // 平台结果先交出来（响应里 budget_hit=true）。为什么不给 all 直接加个默认上限：
   // 发现页搜索要的就是等全，静默截断会让它少一批结果还看不出来。缺省 0 = 不限。
-  search: (keyword, source = 'all', page = 1, pageSize = 0, include = '', budgetMs = 0) =>
+  search: (keyword, source = 'all', page = 1, pageSize = 0, include = '', budgetMs = 0, credits = false) =>
     api.get('/search', {
       params: {
         q: keyword,
@@ -437,6 +453,8 @@ export const SearchAPI = {
         ...(pageSize > 0 ? { page_size: pageSize } : {}),
         ...(include ? { include } : {}),
         ...(budgetMs > 0 ? { budget_ms: budgetMs } : {}),
+        // 换版本候选要「原唱/翻唱」证据：外挂源不给，请后端回原生补一次
+        ...(credits ? { credits: '1' } : {}),
       },
       // 预算管的是「后端什么时候不再等平台」，不是「浏览器什么时候不再等后端」。
       // 后者必须比前者宽，否则预算还没到、axios 先按默认 30s 掐了。

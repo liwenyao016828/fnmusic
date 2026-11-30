@@ -313,6 +313,14 @@ type Config struct {
 	UpgradeSweepBatch func() int
 	// UpgradeIgnoreCooldown 是否无视 24 小时冷却位（失败后立刻可重试），nil = 否。
 	UpgradeIgnoreCooldown func() bool
+
+	// ── 每日推荐预构建（可选，默认关；见 daily_prebuild.go）──
+	//
+	// DailyPrebuildEnabled 预构建开关，nil = 关。打开后每天在 DailyPrebuildHour 点
+	// 把「认识的用户」今天那一份每日推荐提前算好，用户白天点开直接命中缓存。
+	DailyPrebuildEnabled func() bool
+	// DailyPrebuildHour 每天几点预构建（0–23），nil 或越界 = 5 点。
+	DailyPrebuildHour func() int
 	// UIDevFile 是注入脚本的「开发覆盖」文件路径；文件存在且非空时优先发它。
 	//
 	// 注入界面只能在官方页面里看效果，而脚本平时是 `go:embed` 进二进制的 ——
@@ -599,6 +607,20 @@ type Interceptor struct {
 	upgradeSweepIntervalFn  func() time.Duration
 	upgradeSweepBatchFn     func() int
 
+	// 每日推荐预构建（见 daily_prebuild.go）：一个开关 + 一个钟点。
+	// nil = 没注入 → 当「关 / 5 点」处理，生产环境默认关。
+	dailyPrebuildEnabled func() bool
+	dailyPrebuildHourFn  func() int
+	// dailyPrebuildMu/dailyPrebuildStop/dailyPrebuildGen 管常驻循环，口径同 upgrade*。
+	dailyPrebuildMu   sync.Mutex
+	dailyPrebuildStop chan struct{}
+	dailyPrebuildGen  int
+	// dailyUsersMu/dailyUsers 是「认识的用户 → 最近来访时刻」表。
+	//
+	// 只用来决定「该替谁预构建」：没有凭据时用户标识是空串，那种情况不预构建。
+	dailyUsersMu sync.Mutex
+	dailyUsers   map[string]time.Time
+
 	// quality 管「替换音质」的扫描任务（见 quality.go）。
 	// 它在 New() 里建好（内置 mutex，零值不可用）。
 	quality *qualityScanState
@@ -663,6 +685,13 @@ type Interceptor struct {
 	// （见 online.QueryResolver 的说明）。见 lxresolve.go。
 	lxMu         sync.Mutex
 	lxItems      map[string]map[string]any
+
+	// lxCoolMu/lxCools 是「洛雪源冷却」表（键 = 源 key：wy / tx / kg / mg…）。
+	//
+	// 一个源被上游限流不该拖累别的源，更不该拖累曲目自己平台的解析器 ——
+	// 所以是**按源**冷却，不是全局熔断。口径与理由见 lxhealth.go。
+	lxCoolMu sync.Mutex
+	lxCools  map[string]*lxCoolState
 	lyricFetch   func(t online.Track) string
 	nmFetch      func(ctx context.Context, id string, limit int) (string, string, []online.Track)
 	chartFetch   func(ctx context.Context, source, id string, limit int) (string, string, []online.Track, error)
@@ -758,6 +787,8 @@ func New(cfg Config) *Interceptor {
 		upgradeSweepIntervalFn:  cfg.UpgradeSweepInterval,
 		upgradeSweepBatchFn:     cfg.UpgradeSweepBatch,
 		upgradeIgnoreCooldownFn: cfg.UpgradeIgnoreCooldown,
+		dailyPrebuildEnabled:    cfg.DailyPrebuildEnabled,
+		dailyPrebuildHourFn:     cfg.DailyPrebuildHour,
 		searcher:                searcher,
 		searcherCtx:             searcherCtx,
 		searchFallback:          searcher == nil && searcherCtx == nil,

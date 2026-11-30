@@ -157,8 +157,10 @@ test('pushEngine 的生产者路径全部走 producerStopped / producerMustStop'
   assert.ok(!/isRowStopped\(rowKey\)/.test(enqueue[0]), 'enqueueSongs 不能只认行停止（会漏掉停止全部）')
 
   // 批次 ticker 与排空后推送
-  assert.match(pushEngineJs, /async function autoFillPending\(\)[\s\S]*?producerMustStop\(\{[\s\S]*?queueStopped: downloadManager\.producerStopped\(\)/,
-    'autoFillPending（每 8 秒的批次 ticker）必须先看队列停止与整队暂停')
+  const fill = pushEngineJs.match(/async function autoFillPending\([^)]*\) \{[\s\S]*?\n\}/)
+  assert.ok(fill, '找不到 autoFillPending')
+  assert.match(fill[0], /producerMustStop\(\{[\s\S]*?queueStopped: downloadManager\.producerStopped\(\)[\s\S]*?queuePaused: backendDownload\.paused\.value === true/,
+    'autoFillPending 必须检查队列停止与整队暂停')
   assert.match(pushEngineJs, /async function autoPushRow\(row\)[\s\S]*?producerStopped\(row\.key\)/,
     'autoPushRow 必须看闸门')
   assert.match(pushEngineJs, /waitUnlessStopped\(AUTO_PUSH_SETTLE_MS/,
@@ -168,6 +170,18 @@ test('pushEngine 的生产者路径全部走 producerStopped / producerMustStop'
   assert.match(pushEngineJs, /stopWatchers\.add\(timer\)/g, 'watchFillCompletion / watchQueueDrain 的定时器要登记')
   assert.match(pushEngineJs, /function clearFillTimers\(\)/, '要有 clearFillTimers 供停止全部调用')
   assert.match(pushEngineJs, /clearFillTimers,/, 'clearFillTimers 要从 pushEngine 导出')
+})
+
+test('只执行飞牛同步不会补下载，手动执行下载时也只处理当前订阅', () => {
+  const run = pushEngineJs.match(/async function runRow\(row\) \{[\s\S]*?\n\}/)?.[0] || ''
+  assert.match(run, /if \(row\.download\) for \(const m of row\.monitors\) jobs\.push\(MonitorAPI\.run\(m\.id\)\)/)
+  assert.match(run, /const downloading = !!row\.download/)
+  assert.match(run, /if \(downloading\) await autoFillPending\(row\.key\)/)
+  assert.equal((run.match(/\bautoFillPending\(/g) || []).length, 1)
+
+  const fill = pushEngineJs.match(/async function autoFillPending\([^)]*\) \{[\s\S]*?\n\}/)?.[0] || ''
+  assert.match(fill, /if \(rowKey && row\.key !== rowKey\) continue/)
+  assert.match(fill, /if \(!row\.download \|\| !row\.hasDownload\) continue/)
 })
 
 test('producerStopped 一处实现两处来源（行停止 + 队列停止）', () => {

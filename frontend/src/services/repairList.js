@@ -317,13 +317,11 @@ export function qualityRank(quality) {
  *
  * @param {Array} list `/api/search` 的 list
  * @param {number} [wantSec] 原文件时长（秒），0 = 不比时长
- * @param {{keyword?: string, artist?: string}} [opts] keyword 用来算匹配度与原唱/翻唱，
- *   artist 是原文件的歌手 —— 缺了就只能按时长/音质排（老行为）
+ * @param {{keyword?: string}} [opts] keyword 仅用于标题匹配；版本身份以平台曲目标注为准。
  */
 export function candidateRows(list, wantSec = 0, opts = {}) {
   const want = Number(wantSec) || 0
   const keyword = String(opts.keyword || '').trim()
-  const wantArtist = String(opts.artist || '').trim()
   return (list || [])
     .map((it) => {
       const durationSec = Number(it.duration) || parseInterval(it.interval)
@@ -344,7 +342,8 @@ export function candidateRows(list, wantSec = 0, opts = {}) {
         albumMid: it.album_mid || '',
         hash: it.hash || '',
         matchScore: keyword ? titleMatchScore(name, keyword) : 0,
-        version: versionLabel(name, singer, keyword, wantArtist),
+        version: versionLabel(it, keyword),
+        originalArtist: String(it.original_artist || '').trim(),
         // 可用性预检的结论，search 之后由 probeCandidates 填（见下）
         probe: null,
       }
@@ -405,26 +404,12 @@ export function titleMatchScore(name, keyword) {
   return 0
 }
 
-/** 两个歌手名是不是同一个人（容忍「周杰伦/某某」「某某 feat. 周杰伦」这类拼接）。 */
-export function sameArtist(a, b) {
-  const x = normText(a)
-  const y = normText(b)
-  if (!x || !y) return false
-  return x === y || x.includes(y) || y.includes(x)
-}
-
-/**
- * 候选是原唱还是翻唱。
- *
- * 判据只有歌手名 —— 各平台搜索结果里**没有**「是否翻唱」这个字段，编不出来。
- * 所以口径是：歌名对得上（同一首歌）时，歌手与原文件歌手一致 = 原唱，否则 = 翻唱；
- * 歌名都对不上（搜出来的别的歌）就不打标签，免得把「别的歌」标成翻唱。
- */
-export function versionLabel(name, singer, keyword, wantArtist) {
-  if (titleMatchScore(name, keyword) <= 0) return ''
-  if (/翻唱|cover|翻自/i.test(String(name || ''))) return '翻唱'
-  if (!wantArtist || !singer) return ''
-  return sameArtist(singer, wantArtist) ? '原唱' : '翻唱'
+/** 只认平台对这条曲目的版本标注；同名、歌手相同或不同都不是证据。 */
+export function versionLabel(track, keyword) {
+  if (titleMatchScore(track?.name, keyword) <= 0) return ''
+  if (track.version_type === 'cover') return '翻唱'
+  if (track.version_type === 'original' && String(track.original_artist || '').trim()) return '原唱'
+  return ''
 }
 
 

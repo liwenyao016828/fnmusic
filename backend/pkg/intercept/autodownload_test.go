@@ -213,7 +213,7 @@ func TestBeginDownloadIsAtomic(t *testing.T) {
 	for k := 0; k < n; k++ {
 		go func() {
 			defer wg.Done()
-			if ok, _ := h.it.beginDownload(fake); ok {
+			if ok, _, _ := h.it.beginDownload(fake); ok {
 				mu.Lock()
 				claimed++
 				mu.Unlock()
@@ -225,11 +225,11 @@ func TestBeginDownloadIsAtomic(t *testing.T) {
 		t.Fatalf("同一首歌 64 个并发触发只该有一个占到名额，实际 %d 个", claimed)
 	}
 	// 没释放之前再来一个也不能占（占位要在整个下载期间有效）。
-	if ok, _ := h.it.beginDownload(fake); ok {
+	if ok, _, _ := h.it.beginDownload(fake); ok {
 		t.Fatal("下载没结束时不该再放行第二个")
 	}
 	h.it.unmarkDownloading(fake)
-	if ok, _ := h.it.beginDownload(fake); !ok {
+	if ok, _, _ := h.it.beginDownload(fake); !ok {
 		t.Fatal("上一个下完之后应该能被再次触发（换源重下就是靠这条）")
 	}
 }

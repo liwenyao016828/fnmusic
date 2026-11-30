@@ -13,10 +13,20 @@ import test from 'node:test'
 
 import {
   playlistKey, monitorKeys, taskKey, pickSubscription, setSubscriptionEnabled,
-  buildSubscriptions, setCapability, subscribePlaylist, anySubscriptionRanOnce,
+  autoDownloadMonitor, buildSubscriptions, setCapability, subscribePlaylist, anySubscriptionRanOnce,
   pushGuideSteps, pushGuideDoneCount, SUBSCRIBE_INTERVAL_MINUTES,
 } from './subscribe.js'
 import { MonitorAPI, PushAPI, FnosAPI } from '../api/client.js'
+
+test('自动补下载只选运行中且明确允许下载的监控', () => {
+  const disabled = { enabled: false, auto_download: true }
+  const syncOnly = { enabled: true, auto_download: false }
+  const pendingPush = { enabled: true, missing: ['track'] }
+  const allowed = { enabled: true, auto_download: true }
+  assert.equal(autoDownloadMonitor({ monitors: [], tasks: [pendingPush] }), undefined)
+  assert.equal(autoDownloadMonitor({ monitors: [disabled, syncOnly], tasks: [pendingPush] }), undefined)
+  assert.equal(autoDownloadMonitor({ monitors: [disabled, syncOnly, allowed] }), allowed)
+})
 
 test('playlistKey：网易云的各种链接形态都能认出平台与歌单 ID', () => {
   const want = 'wy:3778678'
@@ -115,12 +125,7 @@ test('pickSubscription：没匹配到任何记录时返回 null（界面显示�
 
 // ── 停止 / 恢复：请求体必须发对 ──────────────────────────────────────────────
 //
-// 守的判据：**「恢复更新」必须能把订阅救回来**。
-// 监控接口在 v2.1.12 之前有个 `!=` 写反的 bug，点「停止更新」会把 auto_download 关掉，
-// 而界面上没有单独改这个开关的入口（只有「新建监控」的表单里有）—— 老订阅只能靠
-// 「恢复更新」重新断言一次配置来自愈。所以这里钉住两条请求体：
-//   停止 → 只带 enabled（别去动用户自己的配置）
-//   恢复 → enabled + auto_download + embed（把订阅该有的样子重新说一遍）
+// 普通暂停和恢复都只改 enabled；明确打开下载能力才写 auto_download。
 
 /** 临时替换两个 API 对象上的方法，记录调用参数 */
 function stubApis() {
@@ -155,12 +160,12 @@ test('setSubscriptionEnabled(false)：停止更新只改 enabled，不碰 auto_d
   }
 })
 
-test('setSubscriptionEnabled(true)：恢复更新重新断言 auto_download / embed（老订阅自愈）', async () => {
+test('setSubscriptionEnabled(true)：恢复更新不打开未授权的下载', async () => {
   const { calls, restore } = stubApis()
   try {
-    await setSubscriptionEnabled({ monitors: [{ id: 'm1' }], tasks: [] }, true)
+    await setSubscriptionEnabled({ monitors: [{ id: 'm1', auto_download: false }], tasks: [] }, true)
     assert.equal(calls.length, 1)
-    assert.deepEqual(calls[0].patch, { enabled: true, auto_download: true, embed: true })
+    assert.deepEqual(calls[0].patch, { enabled: true })
   } finally {
     restore()
   }
@@ -211,7 +216,7 @@ test('setSubscriptionEnabled：没有 id 的记录直接跳过（不发出空请
 /** 造一条监控记录 */
 function mon(over = {}) {
   return {
-    id: 'm1', name: '某歌单（订阅）', enabled: true, sources: ['wy'],
+    id: 'm1', name: '某歌单（订阅）', enabled: true, auto_download: true, sources: ['wy'],
     interval_minutes: 360, baseline_done: true, pendingCount: 0,
     target: { playlists: [{ link: 'https://music.163.com/playlist?id=3778678' }] },
     ...over,

@@ -19,6 +19,7 @@ export const SETTINGS_GROUPS = [
   { id: 'files', name: '命名与文件' },
   { id: 'storage', name: '存储' },
   { id: 'integration', name: '集成' },
+  { id: 'recommend', name: '推荐' },
   { id: 'logs', name: '日志' },
   { id: 'about', name: '关于' },
 ]

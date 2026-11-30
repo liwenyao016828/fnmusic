@@ -49,7 +49,7 @@
 
     <template v-else>
       <!-- 列表：只展前 40 条，够判断性质；修完可以再扫 -->
-      <div class="mt-2 max-h-[240px] overflow-y-auto rounded-[12px] border border-[var(--ys-border)]">
+      <div class="mt-2 max-h-[min(240px,45dvh)] overflow-y-auto rounded-[12px] border border-[var(--ys-border)]">
         <div
           v-for="(it, i) in visibleIssues"
           :key="it.path + i"

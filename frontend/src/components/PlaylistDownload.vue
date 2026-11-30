@@ -115,7 +115,7 @@
               隐藏已在库的
             </label>
           </div>
-          <div class="max-h-[520px] divide-y divide-[var(--ys-border)] overflow-y-auto">
+          <div class="max-h-[min(520px,60dvh)] divide-y divide-[var(--ys-border)] overflow-y-auto">
             <div
               v-for="(s, i) in visibleSongs" :key="s.id || i"
               class="flex items-center gap-3 px-4 py-2.5"

@@ -15,6 +15,25 @@ import (
 // 老逻辑只拼 data + message，于是 b.Len()==0 返回空串 —— 模型拿到的工具结果
 // 是一片空白，只能回一句「查不到」。这类接口不止一个，所以兜底放在 summarizeResult，
 // 不放单个能力里。
+func TestSummarizeDownloadDiagnosticsShowsCoolingAndState(t *testing.T) {
+	body := []byte(`{"code":200,"data":{"ready":true,"paused":false,"active_source":"tx","subscriptions":{"managed":true},"dir":"/private/path","sources":[{"id":"wy","cooling":true,"remain_ms":12500},{"id":"kg","cooling":false}]}}`)
+	got := summarizeDownloadDiagnostics(body)
+	for _, want := range []string{"后台下载就绪: true", "当前下载源: tx", "冷却音源 wy：剩余 12.5 秒"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("诊断缺少 %q: %s", want, got)
+		}
+	}
+	if strings.Contains(got, "/private/path") {
+		t.Errorf("意外泄露本地目录: %s", got)
+	}
+}
+
+func TestSummarizeDownloadDiagnosticsHandlesMissingEnvelope(t *testing.T) {
+	if got := summarizeDownloadDiagnostics([]byte(`not-json`)); got != "后台下载状态不可用，未能诊断。" {
+		t.Fatalf("unexpected result: %s", got)
+	}
+}
+
 func TestSummarizeResultNeverReturnsEmpty(t *testing.T) {
 	cases := []struct {
 		name string

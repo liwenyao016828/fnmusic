@@ -408,6 +408,9 @@ func (rt *Runtime) executeCall(ctx context.Context, sessionID string, call APICa
 		}
 		status, body := rt.executor.Do(req)
 		result := summarizeResult(status, body, req.URL.Query().Get("filter"))
+		if cap.Name == "download_diagnostics" && status >= 200 && status < 300 {
+			result = summarizeDownloadDiagnostics(body)
+		}
 		// 界面预览用短摘要；模型拿到的是完整 result（截断只影响展示，不影响推理）
 		emitEvent(emit, "tool", map[string]any{"name": cap.Name, "status": "done", "result": toolPreview(result)})
 		return callOutcome{content: result}

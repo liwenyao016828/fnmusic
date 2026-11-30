@@ -37,6 +37,10 @@ type UnifiedSong struct {
 	FileSize  int64  `json:"file_size,omitempty"`
 	RawSource string `json:"raw_source"`
 
+	// Explicit credits from the search provider, never inferred from local tags.
+	VersionType    string `json:"version_type,omitempty"`
+	OriginalArtist string `json:"original_artist,omitempty"`
+
 	// ── 补全用的元数据（2026-09-22 新增）──
 	//
 	// ⚠️ 这几个值**全部来自平台搜索响应本身**，不是推断出来的：
@@ -535,6 +539,15 @@ func HandleSearch(w http.ResponseWriter, r *http.Request) {
 		results = filterAndRankSongs(keyword, Search(keyword, platform, page, pageSize*2))
 	}
 
+	// 原唱/翻唱证据按需补取（`?credits=1`）。
+	//
+	// 为什么是可选参数：这一步要额外问一次网易原生搜索。发现页搜索不需要它，
+	// 平白多一次上游请求；换版本候选抽屉需要它（候选来自外挂源时没有版本证据）。
+	// 缺省不补 = 老行为一字不变。
+	if q.Get("credits") == "1" {
+		results = EnrichVersionCredits(results)
+	}
+
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
 		"code":     200,
 		"message":  "ok",
@@ -548,7 +561,7 @@ func HandleSearch(w http.ResponseWriter, r *http.Request) {
 			"total":      len(results),
 			"budget_hit": budgetHit,
 			"keyword":    keyword,
-			"platform": platform,
+			"platform":   platform,
 		},
 		"list":  results,
 		"total": len(results),
@@ -877,18 +890,35 @@ func fetchLyric(source, songmid, title, singer string, durationSec int, hash str
 // searchNetEaseRaw 网易云搜索的**真实请求**实现。
 // 带缓存、带上限速的对外入口是同名的 searchNetEase（见 cache.go）。
 func searchNetEaseRaw(keyword string, page, limit int) []UnifiedSong {
+	list, _ := searchNetEaseCreditRows(context.Background(), keyword, page, limit)
+	return list
+}
+
+// SearchNetEaseCredits returns native search rows with unmodified version credits.
+// A cross-platform match or an inferred credit is not proof of an original recording.
+func SearchNetEaseCredits(ctx context.Context, keyword string) ([]UnifiedSong, error) {
+	return searchNetEaseCreditRows(ctx, keyword, 1, 50)
+}
+
+func searchNetEaseCreditRows(ctx context.Context, keyword string, page, limit int) ([]UnifiedSong, error) {
 	apiURL := fmt.Sprintf("https://music.163.com/api/cloudsearch/pc?s=%s&type=1&offset=%d&limit=%d",
 		url.QueryEscape(keyword), (page-1)*limit, limit)
 
-	req, _ := http.NewRequest("GET", apiURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+	if err != nil {
+		return nil, err
+	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
 	req.Header.Set("Referer", "https://music.163.com/")
 
 	resp, err := doHTTP(req)
-	if err != nil || resp.StatusCode != 200 {
-		return nil
+	if err != nil {
+		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("网易云搜索返回 HTTP %d", resp.StatusCode)
+	}
 
 	var raw struct {
 		Result struct {
@@ -904,7 +934,13 @@ func searchNetEaseRaw(keyword string, page, limit int) []UnifiedSong {
 					Name   string `json:"name"`
 					PicURL string `json:"picUrl"`
 				} `json:"al"`
-				Duration int `json:"dt"`
+				Duration             int `json:"dt"`
+				OriginCoverType      int `json:"originCoverType"`
+				OriginSongSimpleData struct {
+					Artists []struct {
+						Name string `json:"name"`
+					} `json:"artists"`
+				} `json:"originSongSimpleData"`
 				// 补全用（实测这三个键都在搜索响应里，以前没取）：
 				//   publishTime = 发行时间毫秒戳；no = 碟内曲序；cd = 光盘序号（字符串 "01"）
 				PublishTime int64  `json:"publishTime"`
@@ -920,8 +956,16 @@ func searchNetEaseRaw(keyword string, page, limit int) []UnifiedSong {
 		} `json:"result"`
 	}
 
-	body, _ := io.ReadAll(resp.Body)
-	_ = json.Unmarshal(body, &raw)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > 8<<20 {
+		return nil, fmt.Errorf("网易云搜索响应过大")
+	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, fmt.Errorf("网易云搜索响应格式异常: %w", err)
+	}
 
 	list := make([]UnifiedSong, 0, len(raw.Result.Songs))
 	for _, s := range raw.Result.Songs {
@@ -968,8 +1012,23 @@ func searchNetEaseRaw(keyword string, page, limit int) []UnifiedSong {
 			AlbumID:   albumIDString(s.Album.ID),
 			ArtistIDs: nonEmptyIDs(artistIDs),
 		})
+		row := &list[len(list)-1]
+		switch s.OriginCoverType {
+		case 1:
+			row.VersionType = "original"
+			row.OriginalArtist = row.Singer
+		case 2:
+			row.VersionType = "cover"
+			var credits []string
+			for _, a := range s.OriginSongSimpleData.Artists {
+				if name := strings.TrimSpace(a.Name); name != "" {
+					credits = append(credits, name)
+				}
+			}
+			row.OriginalArtist = strings.Join(credits, ", ")
+		}
 	}
-	return list
+	return list, nil
 }
 
 // 2. QQ Music (HD album cover via Albummid)
