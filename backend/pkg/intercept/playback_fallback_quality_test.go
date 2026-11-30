@@ -10,12 +10,13 @@ import (
 
 // 这一组用例盯的是「跨源兜底挑谁」（见 playback_fallback.go 的 resolvePlaybackFallback）。
 //
-// 背景：候选是按**声明**音质排的序（sortByPreference → betterCandidate 看的是
-// UnifiedSong.Quality），但「声明」不等于「真的能拿到这个档」—— 外挂源经常
-// 标着 flac、实际只给 128k。所以兜底不能「按顺序第一个成功就返回」，而要比
-// **实际拿到的档位**：宁可多问一个源，也要拿到能拿到的最高档。
+// 政策（2026-11-30 用户拍板：在线播放**以快为主**）：能播就先播，第一个通过
+// 验收的候选直接返回，不再为了「更高档位」多问第二个源 —— 换源本身就要多花
+// 几秒搜索+解析，而用户要的是尽快出声。所以候选顺序是「声明音质高的在前」，
+// 但**第一个能播的就是答案**。
 //
-// 「能播」仍然优先于「音质高」：所有候选都失败就是失败。
+// 「能播」的验收由调用方给（accept 回调）：直链非空、不是试听片段、
+// 实际拉一下 CDN 能拿到正经音频。所有候选都失败才算失败。
 
 // tierResolverPool 造一个池：每个平台的每条 id 都能解析，并带上指定档位。
 func tierResolverPool(answers map[string]map[string]string) *online.Pool {
@@ -35,7 +36,7 @@ func tierResolverPool(answers map[string]map[string]string) *online.Pool {
 	return online.NewPool(resolvers...)
 }
 
-func TestPlaybackFallbackPrefersActualTierOverOrder(t *testing.T) {
+func TestPlaybackFallbackPrefersFirstPlayableOverTier(t *testing.T) {
 	h := newHarness(t)
 	// mg 声明 flac（所以排在候选第一位），实际只给 128k；
 	// kw 声明 320k（排第二），实际给无损。
@@ -54,10 +55,46 @@ func TestPlaybackFallbackPrefersActualTierOverOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("跨源兜底失败：%v", err)
 	}
-	// 声明 flac 的 mg 实际只有 128k；声明 320k 的 kw 实际给的是无损。
-	// 应该选实际档位更高的 kw，而不是按顺序截胡。
+	// 以快为主：排在第一位的 mg 能播就用它，不再为了无损多问 kw。
+	if used.Platform != "mg" {
+		t.Errorf("第一个能播的候选该是 mg，得到 %s/%s", used.Platform, used.PlatformID)
+	}
+}
+
+// 试听片段必须被跳过：验收回调说「不行」就继续问下一个。
+func TestPlaybackFallbackSkipsRejectedCandidate(t *testing.T) {
+	h := newHarness(t)
+	h.it.pool = tierResolverPool(map[string]map[string]string{
+		"wy": {},
+		"mg": {"mg-1": "128k"},
+		"kw": {"kw-1": "320k"},
+	})
+	h.it.cfg.DownloadSources = func() []string { return []string{"mg", "kw"} }
+	h.setSongs(
+		search.UnifiedSong{ID: "mg-1", Songmid: "mg-1", Name: "甲", Singer: "A", Source: "mg", Duration: 200, Quality: "flac"},
+		search.UnifiedSong{ID: "kw-1", Songmid: "kw-1", Name: "甲", Singer: "A", Source: "kw", Duration: 200, Quality: "320k"},
+	)
+
+	_, used, err := h.it.resolvePlayback(context.Background(), playTrack("wy", "900", "甲", "A", 200),
+		func(cand online.Track, _ *online.Resolved) bool { return cand.Platform != "mg" })
+	if err != nil {
+		t.Fatalf("跳过一个候选后仍应成功：%v", err)
+	}
 	if used.Platform != "kw" {
-		t.Errorf("应按实际档位选 kw（无损），得到 %s/%s", used.Platform, used.PlatformID)
+		t.Errorf("mg 被拒后该取 kw，得到 %s/%s", used.Platform, used.PlatformID)
+	}
+}
+
+// 上游标了「试听」的直链，即使能解析出来也不能当成功。
+func TestPlaybackRejectsUpstreamPreview(t *testing.T) {
+	h := newHarness(t)
+	h.it.pool.Register(&stubResolver{platform: "wy", answers: map[string]*online.Resolved{
+		"900": {URL: "https://cdn.invalid/wy-900.mp3", Format: "mp3", Size: 4096, Preview: true},
+	}})
+	h.it.cfg.DownloadSources = func() []string { return nil }
+
+	if _, _, err := h.it.resolvePlayback(context.Background(), playTrack("wy", "900", "甲", "A", 200)); err == nil {
+		t.Fatal("试听直链不该算成功")
 	}
 }
 

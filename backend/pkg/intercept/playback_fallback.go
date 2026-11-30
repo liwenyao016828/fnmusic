@@ -59,63 +59,34 @@ type fbEntry struct {
 	expire time.Time
 }
 
-// resolvePlaybackFallback 在兜底候选里挑**能播且音质最好**的那条。
+// resolvePlaybackFallback 找一条**第三方**的录音顶上，拿到第一条能播的就收手。
 //
-// # 顺序：音质优先，不是「谁排前面听谁的」
+// 顺序：先问洛雪（同 id 直问，不用搜，最快）→ 再走候选清单（洛雪 / 下载源池，
+// 由 rankedSources 按同名同时长筛出来）。
 //
-// 候选来自 rankedSources（acquire.go），已经按优先级排过序 —— 但那个顺序是
-// 「哪个源更可能找到同一首歌」，不是「哪个源音质更好」。早期实现是「按顺序
-// 试，**第一条解析成功就返回**」，于是：排在前面那个源只有 128k，后面那个源
-// 有无损，也永远听不到无损。
-//
-// 上游（proxy/app.py:4171 起的 _LX_URL_INFLIGHT 与 app.py 的兜底顺序）是
-// 「质量 → 脚本 → 平台」：先在所有候选里找最高档，找不到再降一档。所以这里
-// 改成：逐个候选解析，**记下目前最好的那档**，只有当某个候选给出的档位已经
-// 到达阶梯顶端时才提前收手（避免每次都白问后面几个源，多等十几秒）。
-//
-// 「能播」永远优先于「音质高」：候选全都失败就是失败，不会因为追求无损
-// 而让一首本来能听的歌变成「播不了」。
-func (i *Interceptor) resolvePlaybackFallback(ctx context.Context, t online.Track) (online.Track, *online.Resolved, bool) {
-	cands := i.playbackFallbacks(ctx, t)
-	if len(cands) == 0 {
-		return online.Track{}, nil, false
+// ⚠️ 这里**故意不挑最高档**：以前是「候选逐个试到最高档为止」，用户点一首歌要等
+// 十几秒才出声。现在只要 accept 认了就用 —— 快比高优先（用户 2026-11-30 定的口径）。
+// 想看档位的话，`setNowPlaying` 会如实记下这次到底用了哪一档。
+func (i *Interceptor) resolvePlaybackFallback(ctx context.Context, t online.Track, tiers []string, accept func(online.Track, *online.Resolved) bool) (online.Track, *online.Resolved, bool) {
+	if i.lxResolve != nil && ctx.Err() == nil {
+		res, err := i.lxProbe(ctx, t, tiers)
+		if err == nil && res != nil {
+			c := lxTrackOf(t, res.Tier)
+			if accept(c, res) {
+				return c, res, true
+			}
+		}
 	}
-	tiers := i.playbackTiers()
-	topTier := ""
-	if len(tiers) > 0 {
-		topTier = tiers[0]
-	}
-
-	var bestTrack online.Track
-	var bestRes *online.Resolved
-	bestRank := -1
-	haveBest := false
-	for _, c := range cands {
+	for _, c := range i.playbackFallbacks(ctx, t) {
 		if ctx.Err() != nil {
 			break
 		}
 		res, err := i.pool.ResolveLadder(ctx, c.Platform, c.PlatformID, tiers)
-		if err != nil || res == nil {
-			continue
-		}
-		tier := playbackTierOf(res, c)
-		rank := online.TierRank(tier)
-		// 档位认不出来（rank = -1）也算数 —— 能播就比播不了强，
-		// 所以用 haveBest 单独记「有没有解出来」，不拿 rank 当存在性。
-		if !haveBest || rank > bestRank {
-			bestTrack, bestRes, bestRank, haveBest = c, res, rank, true
-		}
-		// 已经拿到阶梯顶端的档位 → 后面几个候选不可能更好，收手。
-		if topTier != "" && rank >= online.TierRank(topTier) {
-			break
+		if err == nil && accept(c, res) {
+			return c, res, true
 		}
 	}
-	if bestRes == nil {
-		return online.Track{}, nil, false
-	}
-	i.logf("[INTERCEPT] 试听跨源兜底：%s/%s 取不到 → %s/%s（%s）",
-		t.Platform, t.PlatformID, bestTrack.Platform, bestTrack.PlatformID, playbackTierOf(bestRes, bestTrack))
-	return bestTrack, bestRes, true
+	return online.Track{}, nil, false
 }
 
 // playbackFallbacks 返回这首歌的兜底候选（已按优先级排序、可能有缓存）。
@@ -159,9 +130,11 @@ func (i *Interceptor) playbackFallbacks(ctx context.Context, t online.Track) []o
 	}
 
 	out := make([]online.Track, 0, fbCandidates)
+	dlSources := i.downloadSources()
 	for _, c := range ranked {
-		// 同一个平台同一条 id 就是原曲目本身，试它没有意义。
-		if c.Platform == t.Platform && c.PlatformID == t.PlatformID {
+		if (c.Platform == t.Platform && c.PlatformID == t.PlatformID) ||
+			channelOfCandidate(c.Platform, dlSources) == dlChanNative ||
+			(len(t.Artists) > 0 && len(c.Artists) > 0 && !artistOverlap(t.Artists, c.Artists)) {
 			continue
 		}
 		out = append(out, c)
@@ -169,7 +142,9 @@ func (i *Interceptor) playbackFallbacks(ctx context.Context, t online.Track) []o
 			break
 		}
 	}
-	i.fbStore(key, out)
+	if sctx.Err() == nil {
+		i.fbStore(key, out)
+	}
 	return out
 }
 

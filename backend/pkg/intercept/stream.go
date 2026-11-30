@@ -1,7 +1,10 @@
 package intercept
 
 import (
+	"bufio"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -68,10 +71,19 @@ func (i *Interceptor) handleStream(w http.ResponseWriter, r *http.Request) bool 
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 
-	// 试听取音：按「试听音质」偏好走阶梯（见 playback_quality.go）。
-	// `used` 是**实际取音**的那条 —— 默认就是 track 自己，只有「无损优先」换源
-	// 成功时才会不同；日志与界面都必须用 `used`，不能拿 track 糊弄。
-	res, used, err := i.resolvePlayback(ctx, track)
+	var resp *http.Response
+	var closeMedia func()
+	res, used, err := i.resolvePlayback(ctx, track, func(candidate online.Track, link *online.Resolved) bool {
+		if ctx.Err() != nil || shortPlayback(track.Duration, link.Size, link.Bitrate) {
+			return false
+		}
+		var fetchErr error
+		resp, closeMedia, fetchErr = i.openPlaybackMedia(ctx, r, candidate, link, track.Duration)
+		if fetchErr != nil {
+			i.logf("[INTERCEPT] 试听流不可用 %s：%v", candidate.RealID(), fetchErr)
+		}
+		return fetchErr == nil
+	})
 	if err != nil {
 		i.logf("[INTERCEPT] 在线取流失败 %s（%s/%s）：%v",
 			fake, track.Platform, track.PlatformID, err)
@@ -83,48 +95,107 @@ func (i *Interceptor) handleStream(w http.ResponseWriter, r *http.Request) bool 
 		return true
 	}
 
-	// 记下「这次实际用了哪条源、哪一档」给官方页面里的曲率面板看（`_qulv/api/now`）。
-	// 只在结论**变化**时打日志：一次播放会打好几次 Range 请求（拖动、续传、预取），
-	// 每次都说话会把真机日志刷满，真正的问题反而看不见。
-	tier := playbackTierOf(res, used)
-	if i.setNowPlaying(fake, used.Platform, tier) {
-		i.logf("[INTERCEPT] 试听取音 %s：%s · %s（%s，请求档位 %s）",
-			fake, used.Platform, tier, res.Format, i.playbackQuality())
+	defer closeMedia()
+	if r.Method == http.MethodGet && resp.StatusCode != http.StatusRequestedRangeNotSatisfiable {
+		// 记「这次实际用了哪条源、哪一档」，给页面的弹窗读（/api/now?guid=）。
+		// 416 不算取音成功，别让它盖掉上一次的好结论。
+		np := nowPlaying{
+			Platform: playbackPlatform(used.Platform),
+			Channel:  playbackChannel(used, track),
+			From:     playbackPlatform(track.Platform),
+			Quality:  playbackTierOf(res, used),
+		}
+		if i.setNowPlaying(fake, np) {
+			i.logf("[INTERCEPT] 试听取音 %s：%s · %s · %s（%s）",
+				fake, np.From, np.Channel, np.Quality, res.Format)
+		}
 	}
-
-	i.proxyMedia(w, r, used, fake, res)
+	i.proxyMedia(w, r, used, fake, res, resp)
 	return true
 }
 
-// proxyMedia 把第三方直链的内容转发给客户端，保留 Range 语义。
-func (i *Interceptor) proxyMedia(w http.ResponseWriter, r *http.Request, t online.Track, fake string, res *online.Resolved) {
-	req, err := http.NewRequestWithContext(r.Context(), r.Method, res.URL, nil)
+// shortPlayback 判断「这份响应体装不下这首歌」，也就是上游偷偷给了试听片段。
+//
+// 判据是 `size × 8 / bitrate` 折算出来的秒数明显小于曲目时长：平台不明说试听时
+// 只能这么算（真实大小 / 标称码率）。两个条件都要成立才算（差 15 秒以上**且**
+// 不足 65%）—— 只差一点的多半是码率不是 VBR 标称值，误杀正常播放更难受。
+//
+// ⚠️ `bitrate` 单位是 **bps**（网易云 `br=320000`，不是 320）。任一参数未知
+// （0）就不判：宁可放它过去，也别把「平台没给信息」当成「有问题」。
+func shortPlayback(want int, size int64, bitrate int) bool {
+	if want <= 0 || size <= 0 || bitrate <= 0 {
+		return false
+	}
+	seconds := float64(size) * 8 / float64(bitrate)
+	return seconds+15 < float64(want) && seconds < float64(want)*0.65
+}
+
+type playbackBody struct {
+	io.Reader
+	io.Closer
+}
+
+// openPlaybackMedia 真取一次媒体响应，**确认它能播之后**才把响应交给调用方。
+//
+// 为什么必须真取：用户报的是「有链接却没声音」——直链能解析出来、Range 探活也能
+// 过（`/api/player/check` 只看头 2KB），但点开是错误页或 30 秒试听片段。只有把
+// 响应类别、Content-Type、总长度都看一遍才判得出来，而这一次请求**同时就是要发给
+// 播放器的那一次**（不额外多发一次 CDN 请求，否则等于把「快」又丢掉一半）。
+//
+// 两道时间闸：`startup`（4 秒）管**拿到响应头**，拿不到就放弃这条候选去试下一条；
+// 响应到手之后 `stop()` 撤掉这个预算，**后续读 body 不受它约束** —— 不然长歌传到
+// 4 秒就断，比不播更糟。
+func (i *Interceptor) openPlaybackMedia(startup context.Context, r *http.Request, t online.Track, res *online.Resolved, duration int) (*http.Response, func(), error) {
+	ctx, cancel := context.WithCancel(r.Context())
+	budget, stopBudget := context.WithTimeout(startup, 4*time.Second)
+	stop := context.AfterFunc(budget, cancel)
+	defer stopBudget()
+	defer stop()
+	req, err := http.NewRequestWithContext(ctx, r.Method, res.URL, nil)
 	if err != nil {
-		writeJSON(w, http.StatusBadGateway, map[string]any{
-			"code": 502, "msg": "bad media url", "data": nil,
-		})
-		return
+		cancel()
+		return nil, nil, errors.New("invalid media URL")
 	}
 	applyMediaHeaders(req, t, r.Header.Get("Range"), res)
 	resp, err := mediaClient.Do(req)
 	if err != nil {
-		i.logf("[INTERCEPT] 拉取媒体失败 %s：%v", t.RealID(), err)
-		writeJSON(w, http.StatusBadGateway, map[string]any{
-			"code": 502, "msg": "media fetch failed", "data": nil,
-		})
-		return
+		cancel()
+		return nil, nil, errors.New("media request failed")
 	}
-	defer func() { _ = resp.Body.Close() }()
-
-	// 直链死了（M3）：403/404 说明缓存里这条 URL 已经被 CDN 收回 ——
-	// 解析成功不等于现在还能取。清掉这条缓存，让下一次播放重新解析拿新链，
-	// 而不是在接下来的 5 分钟里反复拿同一条死链。响应仍按原样透传，
-	// 客户端会自己重试，重试时就是新链了。
-	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound {
-		i.pool.Invalidate(t.Platform, t.PlatformID)
-		i.logf("[INTERCEPT] 直链已失效（HTTP %d），已清解析缓存待重解析：%s", resp.StatusCode, t.RealID())
+	closeMedia := func() { cancel(); _ = resp.Body.Close() }
+	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && r.Header.Get("Range") != "" && stop() {
+		return resp, closeMedia, nil
 	}
+	total := resp.ContentLength
+	if resp.StatusCode == http.StatusPartialContent {
+		_, total, _ = parseContentRange(resp.Header.Get("Content-Range"))
+	}
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if (resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent) ||
+		strings.HasPrefix(ct, "text/") || strings.Contains(ct, "json") ||
+		shortPlayback(duration, total, res.Bitrate) {
+		closeMedia()
+		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound {
+			i.pool.Invalidate(t.Platform, t.PlatformID)
+		}
+		return nil, nil, fmt.Errorf("invalid or short media response (HTTP %d)", resp.StatusCode)
+	}
+	if r.Method == http.MethodGet {
+		body := bufio.NewReader(resp.Body)
+		if _, err := body.Peek(1); err != nil {
+			closeMedia()
+			return nil, nil, errors.New("media body unavailable")
+		}
+		resp.Body = playbackBody{body, resp.Body}
+	}
+	if !stop() {
+		closeMedia()
+		return nil, nil, errors.New("media startup timed out")
+	}
+	return resp, closeMedia, nil
+}
 
+func (i *Interceptor) proxyMedia(w http.ResponseWriter, r *http.Request, t online.Track, fake string, res *online.Resolved, resp *http.Response) {
 	// 只回传对客户端有意义的头。逐跳头、以及 CDN 自己的 cookie/set-cookie
 	// 都不该泄给官方客户端。
 	for _, name := range []string{

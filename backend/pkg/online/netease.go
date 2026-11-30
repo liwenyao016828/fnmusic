@@ -46,21 +46,17 @@ const (
 
 type neteaseURLResponse struct {
 	Data []struct {
-		ID        int64  `json:"id"`
-		URL       string `json:"url"`
-		Br        int    `json:"br"`
-		Size      int64  `json:"size"`
-		Code      int    `json:"code"`
-		Type      string `json:"type"`
-		Level     string `json:"level"`
-		Fee       int    `json:"fee"`
-		Expi      int    `json:"expi"`
-		Encode    string `json:"encodeType"`
-		FreeTrial struct {
-			Privilege struct {
-				FreeTrialPrivilege bool `json:"freeTrialPrivilege"`
-			} `json:"freeTrialPrivilege"`
-		} `json:"freeTrialInfo"`
+		ID        int64     `json:"id"`
+		URL       string    `json:"url"`
+		Br        int       `json:"br"`
+		Size      int64     `json:"size"`
+		Code      int       `json:"code"`
+		Type      string    `json:"type"`
+		Level     string    `json:"level"`
+		Fee       int       `json:"fee"`
+		Expi      int       `json:"expi"`
+		Encode    string    `json:"encodeType"`
+		FreeTrial *struct{} `json:"freeTrialInfo"`
 	} `json:"data"`
 }
 
@@ -132,6 +128,7 @@ func (r NetEaseResolver) ResolveBatch(ctx context.Context, platformIDs []string)
 				Size:    item.Size,
 				Bitrate: item.Br,
 				Expires: time.Now().Add(neteaseTTL(item.Expi)),
+				Preview: item.FreeTrial != nil,
 			}
 		}
 	}
@@ -295,5 +292,6 @@ func (r NetEaseResolver) ResolveAtTier(ctx context.Context, platformID, tier str
 		Bitrate: item.Br,
 		Expires: time.Now().Add(neteaseTTL(item.Expi)),
 		Tier:    neteaseTierOf(item.Level, item.Br, item.Type),
+		Preview: item.FreeTrial != nil,
 	}, nil
 }

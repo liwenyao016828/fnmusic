@@ -103,9 +103,14 @@ test('下载队列：多选与一键清除记录都在，且只清「已结束�
 
 test('试听音质：注入面板的切换按钮接的是同源通道那两条接口', () => {
   assert.ok(uiJs.includes("BASE + '/api/quality'"), '面板应 POST 音质偏好')
-  // 「正在播放」段已被移除（用户 2026-10-29 要求），面板不再查 /api/now ——
-  // 那条接口只服务于被删掉的那一段，现在由飞牛自己的播放条显示。
-  assert.ok(!uiJs.includes("BASE + '/api/now?guid='"), '面板已移除「正在播放」段，不应再查 /api/now')
+  // /api/now 的用途变过一次，别再让下一个人以为它是给面板用的：
+  // 2026-10-29 移除了面板里常驻的「正在播放」段；2026-11-30 起它只服务
+  // 「播放成功时弹窗显示实际源与音质」—— 播放开始时按 guid 问**一次**。
+  assert.ok(uiJs.includes("BASE + '/api/now?guid='"), '播放开始时应按 guid 问一次实际源与档位')
+  // 这件事必须是事件驱动的：不许开长连接、不许开定时器（脚本是常驻注入的，
+  // 一条 setInterval 会在用户开着页面听歌的整个下午一直跑）。
+  assert.ok(!uiJs.includes('EventSource'), '不要为播报开 SSE 长连接')
+  assert.ok(!uiJs.includes('setInterval('), '零轮询：不要用 setInterval 起定时器')
   assert.ok(uiJs.includes('qualityLabel'), '应有档位标签（认不出的档位照原样显示）')
   // 后端白名单必须真的有这两条 —— 否则脚本发出去只会拿到 404。
   assert.ok(qulvbridgeGo.includes('func (i *Interceptor) handleQulvNow('), '后端应有 now 处理器')

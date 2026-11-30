@@ -542,8 +542,7 @@ type Interceptor struct {
 
 	// nowMu/nowPlay 记「某个虚拟 guid 最近一次试听实际用了哪条源、哪一档」。
 	//
-	// 只给界面看：飞牛官方页面里的曲率面板要显示「正在播放 · 网易云 · 320K」，
-	// 而这行字**只有后端知道** —— 档位是解析时回读出来的，页面上没有任何接口能拿到。
+	// 只给界面看：档位是解析时回读出来的，页面上没有任何接口能拿到。
 	// 内存态、有上限、进程重启即失：它是**当前状态**不是记录（记录是下载那一套的事）。
 	nowMu   sync.Mutex
 	nowPlay map[string]nowPlaying
@@ -683,15 +682,15 @@ type Interceptor struct {
 	// 为什么必须存：LX 脚本的 `musicUrl` 要的是**搜索时那条记录**（`musicInfo`），
 	// 光给一个 id 它解析不出来 —— 与 musicdl 那条路同一个理由
 	// （见 online.QueryResolver 的说明）。见 lxresolve.go。
-	lxMu         sync.Mutex
-	lxItems      map[string]map[string]any
+	lxMu    sync.Mutex
+	lxItems map[string]map[string]any
 
 	// lxCoolMu/lxCools 是「洛雪源冷却」表（键 = 源 key：wy / tx / kg / mg…）。
 	//
 	// 一个源被上游限流不该拖累别的源，更不该拖累曲目自己平台的解析器 ——
 	// 所以是**按源**冷却，不是全局熔断。口径与理由见 lxhealth.go。
-	lxCoolMu sync.Mutex
-	lxCools  map[string]*lxCoolState
+	lxCoolMu     sync.Mutex
+	lxCools      map[string]*lxCoolState
 	lyricFetch   func(t online.Track) string
 	nmFetch      func(ctx context.Context, id string, limit int) (string, string, []online.Track)
 	chartFetch   func(ctx context.Context, source, id string, limit int) (string, string, []online.Track, error)

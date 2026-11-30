@@ -6,7 +6,8 @@
  *   1. 顶栏一个「曲率」入口（图标按钮，插在官方「设置」左边）；
  *   2. 点开是一块面板：试听音质切换、跳转曲率、曲率助手（自然语言指令）、连接状态；
  *   3. 在线曲目的行菜单（「更多操作」）里补一条「下载到曲率」；
- *   4. 一个 toast 报下载结果。
+ *   4. 一个 toast 报下载结果；
+ *   5. 播放开始时一个 toast 报「这次实际用的源与音质」（2026-11-30）。
  *
  * # 四条设计约束（都是想清楚才定的）
  *
@@ -114,8 +115,12 @@
   // 档位标签。键与 `pkg/online/tier.go` 的档位常量、以及 `pkg/intercept` 的
   // playbackQualityOptions 对齐 —— 界面自己编一套标签，迟早会出现「后端认的档位
   // 界面上没得选」这种只能靠人发现的偏差。
+  //
+  // `auto` 的文案（2026-11-30）：在线播放改成**以快为主**（320k → 128k → 无损，
+  // 先出声再谈音质），所以它不再等于「能无损就无损」。这个标签必须跟着改 ——
+  // 名字骗人比没有开关更糟。
   var QUALITY_LABELS = {
-    auto: '自动（能无损就无损）',
+    auto: '自动（先出声）',
     lossless: '无损优先',
     flac: 'FLAC 无损',
     flac24bit: 'FLAC 24bit',
@@ -1092,6 +1097,31 @@
     return '（' + label + (q ? ' · ' + q : '') + '）';
   }
 
+  // describeNowPlaying 把「这次播放实际用了哪条源、哪一档」拼成一句人话。
+  //
+  // 入参是 `/api/now?guid=` 的 data（后端 `nowPlaying`，见
+  // pkg/intercept/playback_quality.go）：platform 是**实际**给链的平台，
+  // channel 说明这条链是原生取的还是换源换来的（native/lx/dl），from 是
+  // 这首歌本来的平台。
+  //
+  // 与 describeSource 同一条铁律：报**实际**来源。在线播放会在本平台拿不到
+  // 直链 / 只给试听片段时换成第三方源（洛雪、下载源池），只说「网易云」等于骗人。
+  var CHANNEL_LABEL = { lx: '洛雪', dl: '下载源', native: '' };
+  function describeNowPlaying(ev) {
+    if (!ev) return '';
+    var src = String(ev.platform || '').trim();
+    var tier = String(ev.tier || '').trim();
+    if (!src && !tier) return '';
+    var text = (PLATFORM_LABEL[src] || src || '未知来源') + (tier ? ' · ' + qualityLabel(tier) : '');
+    var notes = [];
+    var chan = CHANNEL_LABEL[String(ev.channel || '').trim()] || '';
+    if (chan) notes.push(chan);
+    var from = String(ev.from || '').trim();
+    if (from && src && from !== src) notes.push('原 ' + (PLATFORM_LABEL[from] || from));
+    if (notes.length) text += '（' + notes.join(' · ') + '）';
+    return text;
+  }
+
   function download(guid, done) {
     if (!guid) { toast('没认出这首歌，请重新打开一次行菜单', 'err'); return; }
     var rec = index[guid] || {};
@@ -1170,12 +1200,95 @@
     }).observe(document.documentElement, { childList: true, subtree: true });
   }
 
+  /* ── 10.5 「这次播放用了什么」的提示 ─────────────────────────────────
+   *
+   * 用户口径（2026-11-30）：「播放成功时弹窗显示当前采用的源和音质」。
+   *
+   * 触发点只能落在**真的开始播**那一刻：后端取流成功不等于用户在听 ——
+   * 客户端预取下一首、拖动进度条、边听边存的续传，每一种都会各打一次取流
+   * 请求；拿那个当信号，用户会在还没听到声音时就先收到提示。
+   *
+   * 所以：不推、不轮询（约束 3），页面接住 media 的 play，按 guid 往后端问
+   * **一次**结论（源 + 档位 + 换没换源）。guid 就在官方 `<audio>` 的取流地址里
+   * （`/music/api/v1/track/stream?guid=…`，见 pkg/intercept/stream.go）。
+   *
+   * 为什么还挂 `HTMLMediaElement.prototype.play`：`new Audio()` 造出来的元素
+   * 不在文档树里，它的事件冒不到 document，只听 document 会漏掉一部分播放。
+   * 那层包装只是旁听（原样调用、原样返回），不改官方行为。
+   */
+  var announcedGUID = ''; // 已经提示过的那一首（同一首的重复 play 不再弹）
+
+  function guidFromStream(src) {
+    if (!src || typeof src !== 'string') return '';
+    if (src.indexOf('/track/stream') < 0) return '';
+    var m = /[?&]guid=([^&]+)/.exec(src);
+    if (!m) return '';
+    try { return decodeURIComponent(m[1]); } catch (e) { return m[1]; }
+  }
+
+  function askNow(guid, attempt) {
+    if (!guid) return;
+    fetch(BASE + '/api/now?guid=' + encodeURIComponent(guid), { credentials: 'same-origin' })
+      .then(function (res) { return res.json(); })
+      .then(function (body) {
+        var d = (body && body.data) || {};
+        // 没有 platform/tier = 后端这次没走在线取音（本地曲目）或结论还没落。
+        // 后者多问一次：取流链路可能刚好走到一半。问完就没了，不是轮询。
+        if (!d.platform && !d.tier) {
+          if (attempt < 1) setTimeout(function () { askNow(guid, attempt + 1); }, 800);
+          return;
+        }
+        var text = describeNowPlaying({
+          platform: d.platform, tier: d.tier, channel: d.channel, from: d.from
+        });
+        if (text) toast('正在播放 · ' + text, '');
+      })
+      .catch(function () { /* 问不到就不提示：提示失败不该盖过听歌本身 */ });
+  }
+
+  function onMediaPlay(el) {
+    if (!el) return;
+    var guid = guidFromStream(el.currentSrc || el.src || '');
+    if (!guid || guid === announcedGUID) return;
+    // 从中间接着放（暂停后恢复、拖回去重听）不是「开始了这首歌」。
+    if (el.currentTime > 3) return;
+    announcedGUID = guid;
+    askNow(guid, 0);
+  }
+
+  function hookElement(el) {
+    if (!el || !el.addEventListener || el.__qulvPlayHooked) return;
+    try { el.__qulvPlayHooked = true; } catch (e) { return; }
+    el.addEventListener('play', function () { onMediaPlay(el); });
+    // 同一首重播（放到结尾再点一次）要能再提示一次。
+    el.addEventListener('ended', function () { announcedGUID = ''; });
+  }
+
+  function hookMediaPlay() {
+    // 一：文档里的 media 元素（capture 阶段能接住不冒泡的 media 事件）。
+    document.addEventListener('play', function (e) {
+      var el = e.target;
+      hookElement(el);
+      onMediaPlay(el);
+    }, true);
+
+    // 二：不在文档树里的 `new Audio()`，只能从原型上接。
+    var proto = window.HTMLMediaElement && window.HTMLMediaElement.prototype;
+    var orig = proto && proto.play;
+    if (typeof orig !== 'function') return;
+    proto.play = function () {
+      try { hookElement(this); } catch (e) {}
+      return orig.apply(this, arguments);
+    };
+  }
+
   function boot() {
     try { wrapFetch(); } catch (e) {}
     try { wrapXHR(); } catch (e) {}
     try { ensureEntry(); } catch (e) {}
     try { ensureFallbackEntry(); } catch (e) {}
     try { watch(); } catch (e) {}
+    try { hookMediaPlay(); } catch (e) {}
     // 官方 SPA 挂载之后顶栏才存在：首屏补一次，之后交给观察器。
     setTimeout(function () {
       try { ensureEntry(); } catch (e) {}
@@ -1205,6 +1318,8 @@
       harvest: harvest,
       mergeRecord: mergeRecord,
       describeSource: describeSource,
+      describeNowPlaying: describeNowPlaying,
+      guidFromStream: guidFromStream,
       // 面板功能显隐判定：featOnWith 是纯函数（map 缺失/缺键 = 开），
       // featOn 绑定当前模块状态、供控制台排查用。
       featOn: featOn,

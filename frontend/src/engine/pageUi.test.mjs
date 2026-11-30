@@ -323,14 +323,69 @@ test('describeSource 如实报实际来源与音质', () => {
   assert.equal(t.describeSource(null), '');
 });
 
-// ③ 「试听音质」的档位标签（v2.1.120 加的切换按钮用它画胶囊）。
+// ③ 「播放成功时弹窗显示实际源与音质」（2026-11-30 用户指令）。
+//
+// 这条比 describeSource 更容易骗人：在线播放会在本平台拿不到直链、或只给试听
+// 片段时**换成第三方源**（洛雪 / 下载源池），而那正是用户最该看见的一次变化 ——
+// 只报「网易云」等于告诉他这首是网易云给的。
+test('describeNowPlaying 报实际源与音质，换源时带上通道与原名', () => {
+  const t = load();
+  // 本平台自解析：只说源和档位
+  assert.equal(
+    t.describeNowPlaying({ platform: 'wy', from: 'wy', channel: 'native', tier: '320k' }),
+    '网易云 · 320K'
+  );
+  // 换到下载源池的咪咕：必须说清「下载源」和原来是哪个平台
+  assert.equal(
+    t.describeNowPlaying({ platform: 'mg', from: 'wy', channel: 'dl', tier: 'flac' }),
+    '咪咕 · FLAC 无损（下载源 · 原 网易云）'
+  );
+  // 洛雪换源、档位认不出（外挂源常见）→ 不显示空音质，但通道与原名要说
+  assert.equal(
+    t.describeNowPlaying({ platform: 'kg', from: 'tx', channel: 'lx', tier: '' }),
+    '酷狗（洛雪 · 原 QQ音乐）'
+  );
+  // 认不出的平台照原样，不吞
+  assert.equal(t.describeNowPlaying({ platform: 'zzz', from: 'zzz', tier: '128k' }), 'zzz · 128K');
+  // 什么都没有 → 空串（调用方据此决定不弹）
+  assert.equal(t.describeNowPlaying(null), '');
+  assert.equal(t.describeNowPlaying({}), '');
+});
+
+// ③b 提示的触发点：从官方 `<audio>` 的取流地址里认出「是哪一首」。
+//
+// 为什么认地址而不是认页面状态：播放条上的标题是官方渲染的，我们读它要猜 DOM；
+// 而取流地址是曲率自己接管的接口，`guid=` 后面的那串就是虚拟曲目 id（与封面
+// coverId 同一个值）。认不出来的地址（本地曲目的 NAS 直链、别的接口）一律返回
+// 空串 —— 本地曲目没有「用哪条源取的音」这回事，不该弹。
+test('guidFromStream 只从取流地址里认 guid', () => {
+  const t = load();
+  assert.equal(
+    t.guidFromStream('http://nas/music/api/v1/track/stream?guid=abc123'),
+    'abc123'
+  );
+  assert.equal(
+    t.guidFromStream('/music/api/v1/track/stream?format=mp3&guid=abc123&x=1'),
+    'abc123'
+  );
+  // 百分号编码要解开（guid 是 32 位 hex，理论上不会编码，但别在这上面翻车）
+  assert.equal(t.guidFromStream('/music/api/v1/track/stream?guid=a%2Db'), 'a-b');
+  // 不是取流地址 / 没有 guid / 空值 → 空串
+  assert.equal(t.guidFromStream('/music/api/v1/nas/stream?path=/m/a.flac'), '');
+  assert.equal(t.guidFromStream('/music/api/v1/track/stream'), '');
+  assert.equal(t.guidFromStream(''), '');
+  assert.equal(t.guidFromStream(null), '');
+});
+
+// ④ 「试听音质」的档位标签（v2.1.120 加的切换按钮用它画胶囊）。
 //
 // 判据很浅，但必须钉住两件事：已知档位给中文名、**认不出的档位照原样大写显示**。
 // 后者是「宁可显示得丑，也别显示成错的」——后端将来加了新档位（比如 hires），
 // 界面该把它原样露出来让人看见，而不是显示成空白或塞一个错标签。
 test('qualityLabel 给已知档位中文名，认不出的照原样显示', () => {
   const t = load();
-  assert.equal(t.qualityLabel('auto'), '自动（能无损就无损）');
+  // auto 的口径 2026-11-30 变了：在线播放以快为主（先出声），不再是「能无损就无损」。
+  assert.equal(t.qualityLabel('auto'), '自动（先出声）');
   assert.equal(t.qualityLabel('lossless'), '无损优先');
   assert.equal(t.qualityLabel('flac'), 'FLAC 无损');
   assert.equal(t.qualityLabel('320k'), '320K');

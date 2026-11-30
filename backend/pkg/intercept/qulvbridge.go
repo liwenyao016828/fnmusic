@@ -163,6 +163,10 @@ func (i *Interceptor) handleQulvNow(w http.ResponseWriter, r *http.Request) bool
 	if now, ok := i.nowPlayingOf(fake); ok {
 		data["platform"] = now.Platform
 		data["tier"] = now.Quality
+		// channel/from 让页面能说清「换没换源」：native 是原平台直取，lx/dl 是
+		// 换到了第三方源，此时 from 是这首歌本来的平台（见 playback_quality.go）。
+		data["channel"] = now.Channel
+		data["from"] = now.From
 		data["at"] = now.At
 	}
 	writeEnvelope(w, data)
