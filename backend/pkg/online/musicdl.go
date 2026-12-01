@@ -499,58 +499,86 @@ func (m *MusicDL) search(ctx context.Context, keyword string, sources []string, 
 		return nil, nil
 	}
 
-	payload := map[string]any{"keyword": keyword}
-	if len(ask) > 0 {
-		payload["sources"] = ask
-	}
-	if limit > 0 {
-		payload["limit"] = limit
-	}
-
 	timeout := musicdlSearchTimeout
 	if budget > 0 && budget < timeout {
 		timeout = budget
 	}
 
+	// 一个源一条请求，而不是「一条请求带全部源」。
+	//
+	// 为什么拆：sidecar 那边一条请求的等待上限是**整批共享**的（它的 /search 收一批源、
+	// 内部并发跑、整条请求只受一个截止时间约束）。于是只要其中有一个源慢 —— 实测同一个
+	// 源同一句关键词能从 1s 跳到 37s —— 整条请求就被掐掉，而我们当时只能把**这一批
+	// 所有源**都记成失败（分不清是谁慢）。快的源也跟着进冷却，越冷却越久，最后 dl
+	// 渠道整体看起来「全是红的」。拆开之后，慢的只罚它自己。
+	//
+	// 并发度不变：每个源一个 goroutine，总耗时仍 ≈ 最慢那个源，不会因为拆开变慢。
+	var (
+		mu     sync.Mutex
+		items  []MusicDLSong
+		failed int
+		wg     sync.WaitGroup
+	)
+	wg.Add(len(ask))
+	for _, src := range ask {
+		src := src
+		go func() {
+			defer wg.Done()
+			got, ok := m.searchOne(ctx, keyword, src, limit, timeout)
+			mu.Lock()
+			defer mu.Unlock()
+			items = append(items, got...)
+			if !ok {
+				failed++
+			}
+		}()
+	}
+	wg.Wait()
+
+	if failed == len(ask) && len(items) == 0 {
+		return nil, fmt.Errorf("musicdl 的 %d 个源全部不可用", failed)
+	}
+	return items, nil
+}
+
+// searchOne 问**一个源**，成败只记在它自己头上。
+//
+// ok=false 表示这个源这次没成（超时 / 报错）；返回的条目照样交给调用方 ——
+// sidecar 偶尔会把别的源的条目混进来，这里按平台滤掉，与搜索层的口径一致。
+func (m *MusicDL) searchOne(ctx context.Context, keyword, src string, limit int, timeout time.Duration) ([]MusicDLSong, bool) {
+	payload := map[string]any{"keyword": keyword, "sources": []string{src}}
+	if limit > 0 {
+		payload["limit"] = limit
+	}
 	var resp musicdlSearchResp
 	if err := m.postJSON(ctx, "/search", payload, &resp, timeout); err != nil {
-		// 整次超时/失败：这次问过的源全部记一次失败（分不清是哪个慢，就都算上）。
-		for _, src := range ask {
-			m.markSourceFailed(src, err.Error())
-		}
-		return nil, err
+		m.markSourceFailed(src, err.Error())
+		return nil, false
 	}
 
-	// 有结果的源 = 这次是好的；报错的源 = 这次坏了。
-	ok := map[string]bool{}
+	out := make([]MusicDLSong, 0, len(resp.Items))
 	for _, it := range resp.Items {
-		if src := strings.ToLower(strings.TrimSpace(it.Source)); src != "" {
-			ok[src] = true
-		}
-	}
-	errs := make(map[string]MusicDLSideError, len(resp.Errors))
-	for k, v := range resp.Errors {
-		errs[strings.ToLower(strings.TrimSpace(k))] = v
-	}
-	for src, e := range errs {
-		if e.IsInvalid() {
-			// 参数错是我们的问题，喊出来
-			m.logf("[MUSICDL] 搜索源 %s 参数错误：%v", src, e)
-			m.markSourceFailed(src, e.Message)
+		if s := strings.ToLower(strings.TrimSpace(it.Source)); s != "" && s != src {
 			continue
 		}
-		m.logf("[MUSICDL] 搜索源 %s 当前不可用：%v", src, e)
-		m.markSourceFailed(src, e.Message)
+		out = append(out, it)
 	}
-	for src := range ok {
-		if _, bad := errs[src]; !bad {
-			m.markSourceOK(src)
+
+	for k, e := range resp.Errors {
+		if strings.ToLower(strings.TrimSpace(k)) != src {
+			continue
 		}
+		if e.IsInvalid() {
+			m.logf("[MUSICDL] 搜索源 %s 参数错误：%v", src, e)
+		} else {
+			m.logf("[MUSICDL] 搜索源 %s 当前不可用：%v", src, e)
+		}
+		m.markSourceFailed(src, e.Message)
+		return out, false
 	}
-	if len(resp.Items) == 0 && len(resp.Errors) > 0 {
-		return nil, fmt.Errorf("musicdl 的 %d 个源全部不可用", len(resp.Errors))
-	}
-	return resp.Items, nil
+
+	m.markSourceOK(src)
+	return out, true
 }
 
 // MusicDLQuery 是「要解析哪一条」。

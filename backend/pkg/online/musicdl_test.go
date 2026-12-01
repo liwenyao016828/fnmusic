@@ -7,8 +7,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 // 这一组盯的是「外挂进程形态的解析器」：musicdl sidecar。
@@ -261,6 +265,90 @@ func TestSearchFailsOnlyWhenEverySourceFails(t *testing.T) {
 	})
 	if _, err := m.Search(context.Background(), "海屿你", []string{"mg", "bq"}, 15); err == nil {
 		t.Fatal("所有源都失败时应返回错误（让调用方能如实报告「这次没搜到」）")
+	}
+}
+
+// TestSearchAsksEachSourceSeparately 盯的是「一个源一条请求」。
+//
+// 曾经是一条请求带全部源：sidecar 内部虽然并发，但整条请求只有一个截止时间，
+// 里面最慢的那个源一到点，整条请求就没了 —— 于是我们只能把这一批源**全部**
+// 记成失败（真机上就是这么把 8 个源在同一秒一起打成红的）。
+func TestSearchAsksEachSourceSeparately(t *testing.T) {
+	var mu sync.Mutex
+	asked := make([]string, 0, 3)
+	m := fakeSidecar(t, func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Sources []string `json:"sources"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		asked = append(asked, body.Sources...)
+		n := len(asked)
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":     true,
+			"items":  []any{},
+			"errors": map[string]any{},
+			"_n":     n,
+		})
+	})
+	if _, err := m.Search(context.Background(), "海屿你", []string{"mg", "kw", "bq"}, 15); err != nil {
+		t.Fatalf("空结果不算错误：%v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(asked) != 3 {
+		t.Fatalf("三个源应发三条请求，实际 %d：%v", len(asked), asked)
+	}
+	for _, s := range asked {
+		if s == "" {
+			t.Fatalf("有一条请求没带源：%v", asked)
+		}
+	}
+	sort.Strings(asked)
+	if want := []string{"bq", "kw", "mg"}; !reflect.DeepEqual(asked, want) {
+		t.Fatalf("每个源应各问一次：got %v want %v", asked, want)
+	}
+}
+
+// TestSearchSlowSourceDoesNotFailOthers 盯的是拆开的**理由**：
+// 一个源慢到超预算，不该把同一批里按时返回的源一起打成失败。
+func TestSearchSlowSourceDoesNotFailOthers(t *testing.T) {
+	m := fakeSidecar(t, func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Sources []string `json:"sources"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		src := ""
+		if len(body.Sources) > 0 {
+			src = body.Sources[0]
+		}
+		if src == "kw" {
+			time.Sleep(400 * time.Millisecond) // 比预算慢，必然超时
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok": true,
+			"items": []map[string]any{{
+				"id": src + ":1", "source": src, "platform_id": "1",
+				"title": "海屿你", "artist": "马也_Crabbit",
+				"download_url": "https://cdn.invalid/1.mp3", "ext": "mp3",
+				"file_size": 1234,
+			}},
+			"errors": map[string]any{},
+		})
+	})
+	items, err := m.SearchWithBudget(context.Background(), "海屿你", []string{"mg", "kw"}, 15, 100*time.Millisecond)
+	if err != nil {
+		t.Fatalf("有源成功时不该整体报错：%v", err)
+	}
+	if len(items) != 1 || items[0].Source != "mg" {
+		t.Fatalf("只该拿到按时返回的那个源：%+v", items)
+	}
+	if m.SourceCooldownRemaining("mg") != 0 {
+		t.Fatal("按时返回的源不该进冷却")
+	}
+	if m.SourceCooldownRemaining("kw") == 0 {
+		t.Fatal("超时的源该进冷却")
 	}
 }
 
