@@ -29,9 +29,11 @@ package intercept
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"fn-lx-player/pkg/online"
+	"fn-lx-player/pkg/search"
 )
 
 const (
@@ -51,6 +53,18 @@ const (
 	// 取流那条路整体是 20s（见 stream.go），这里留 12s 给它 —— 超了就放弃，
 	// 让上层按「播不了」处理，而不是把一次播放拖到二十几秒。
 	fbBudget = 12 * time.Second
+	// fbSourceBudget 是快腿里**单个源**最多等多久。
+	//
+	// 5s 是从真机逐源实测倒推的（2026-12-01，关键词「晴天 周杰伦」、每源 1 条）：
+	// 快的源 bodian 0.7s / xmfwav 1.1s / mitu 2.6s / gequhai 2.6s / apple 3.5s /
+	// lizhi 4.5s，慢的 bi 45s、kw 直接不返回。5s 能装下所有「能用的源」，
+	// 又不会让一两个坏源把整次播放拖死。
+	fbSourceBudget = 5 * time.Second
+	// fbFastGrace 是拿到第一个候选之后，再给同样快的兄弟源留的宽限。
+	//
+	// 有它才能既「先到先用」又「在几个快源里挑最好的」：第一个候选一到就再等
+	// 1.2s，这段时间里陆续回来的快源结果一起参与排序；1.2s 一到立刻返回。
+	fbFastGrace = 1200 * time.Millisecond
 )
 
 // fbEntry 是一条兜底缓存。
@@ -89,6 +103,80 @@ func (i *Interceptor) resolvePlaybackFallback(ctx context.Context, t online.Trac
 	return online.Track{}, nil, false
 }
 
+// rankedSourcesFast 是 rankedSources 的「快腿」，只给播放兜底用。
+//
+// 与下载那条慢腿的三处差别，全部围绕一件事：**用户点下播放，慢源不该收全场的票**。
+//
+//  1. 每个源只要 1 条。musicdl 每搜到一条就要串十几个第三方站去解析直链（单条 16s
+//     量级），3 条就是三倍。判断「有没有同版录音」一条就够（见 provider.go 的
+//     musicDLPlatformSearcher：ctx 里带预算时它自己也会把条数夹到 1）。
+//  2. ctx 里挂单源预算（online.WithSourceBudget）。预算沿 ctx 传到 musicdl 那条链路，
+//     变成每个源各自的 HTTP 超时 —— 坏源（bi 45s、kw 不返回）到点自己烂掉，
+//     好源照常出结果。这是全局唯一能「按源」下刀的地方。
+//  3. 不等所有源。第一个过筛候选一到，再给同样快的兄弟源 fbFastGrace 的宽限，
+//     然后立刻返回。慢腿的 wg.Wait() 在这里是致命的：它等最慢的那一个。
+//
+// ⚠️ 宁可拿到次优档也要先出声（用户 2026-11-30 定的口径）：返回的列表已经按音质
+// 排过序，但排序的只是「这段时间内回来的那几条」，不是全池。
+func (i *Interceptor) rankedSourcesFast(ctx context.Context, title, artist string, wantSec int) []online.Track {
+	plats := i.searchPlatforms()
+	keyword := strings.TrimSpace(title + " " + artist)
+	lxOn := i.lxSearch != nil
+	if keyword == "" || (len(plats) == 0 && !lxOn) {
+		return nil
+	}
+	sctx := online.WithSourceBudget(ctx, fbSourceBudget)
+	accept := sourceAccept(title, wantSec)
+
+	// 每个源一条 goroutine，结果谁先回来谁先进 channel。容量按发送方数量给足，
+	// 中途返回时剩下的 goroutine 直接写完就走，不会漏在 channel 上。
+	ch := make(chan []search.UnifiedSong, len(plats)+1)
+	for _, p := range plats {
+		go func(p string) {
+			ch <- i.searchCtx(sctx, keyword, p, 1, 3)
+		}(p)
+	}
+	if lxOn {
+		go func() {
+			ch <- i.lxCandidates(sctx, keyword)
+		}()
+	}
+	pending := len(plats)
+	if lxOn {
+		pending++
+	}
+
+	// 宽限计时器：未命中时停着（graceC 为 nil，select 里等于不存在）。
+	grace := time.NewTimer(time.Hour)
+	if !grace.Stop() {
+		<-grace.C
+	}
+	defer grace.Stop()
+	var graceC <-chan time.Time
+
+	matched := make([]search.UnifiedSong, 0, len(plats)+1)
+	for ; pending > 0; pending-- {
+		select {
+		case songs := <-ch:
+			for _, s := range songs {
+				if accept(s) {
+					matched = append(matched, s)
+				}
+			}
+			if len(matched) > 0 && graceC == nil {
+				grace.Reset(fbFastGrace)
+				graceC = grace.C
+			}
+		case <-graceC:
+			return i.tracksFromSongs(matched)
+		case <-ctx.Done():
+			// 到点了也要把已经拿到的交出去 —— 有一条能播的就不该算「没有」。
+			return i.tracksFromSongs(matched)
+		}
+	}
+	return i.tracksFromSongs(matched)
+}
+
 // playbackFallbacks 返回这首歌的兜底候选（已按优先级排序、可能有缓存）。
 //
 // 返回空 = 这首歌在池里找不到同版录音（或池压根没配）。
@@ -114,19 +202,25 @@ func (i *Interceptor) playbackFallbacks(ctx context.Context, t online.Track) []o
 	sctx, cancel := context.WithTimeout(ctx, fbBudget)
 	defer cancel()
 
-	// rankedSources 内部的搜索不接 ctx（musicdl 单条约 16s 不受控），
-	// 所以把它扔进 goroutine，超时就先走 —— 不能让一次兜底把播放拖死。
+	// 走「快腿」而不是 rankedSources：播放这条路上，等最慢的那个源就是等 45s。
+	// 快腿的差别只有三处（每源 1 条、单源预算、先到先用），见 rankedSourcesFast。
 	done := make(chan []online.Track, 1)
 	go func() {
-		done <- i.rankedSources(sctx, t.Title, t.Artist(), t.Duration)
+		done <- i.rankedSourcesFast(sctx, t.Title, t.Artist(), t.Duration)
 	}()
 
 	var ranked []online.Track
 	select {
 	case ranked = <-done:
 	case <-sctx.Done():
-		// 没等到：不写缓存（这次没搜出结论，不代表没有）。
-		return nil
+		// 快腿自己会在 ctx 到点时把**已经拿到的**交出去（见 rankedSourcesFast 的
+		// ctx.Done 分支），所以这里再给它一点时间把结论送过来 —— 一条能播的候选
+		// 不该因为「另一个源完全不理会 ctx」被丢掉。
+		select {
+		case ranked = <-done:
+		case <-time.After(200 * time.Millisecond):
+			return nil
+		}
 	}
 
 	out := make([]online.Track, 0, fbCandidates)

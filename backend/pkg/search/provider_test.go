@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"fn-lx-player/pkg/online"
 )
@@ -183,5 +184,58 @@ func TestRegisterPlatformsRegistersEachPlatform(t *testing.T) {
 		if lookupSearcher(p) == nil {
 			t.Fatalf("%s 没注册上", p)
 		}
+	}
+}
+
+// ctx 里带单源预算时，每次请求的条数必须夹到 1。
+//
+// 为什么：musicdl 每搜到一条就要串十几个第三方站去解析直链（真机单条 16s 量级）。
+// perPage 的 10 条在这种「只想知道有没有同版录音」的调用场景（探测腿、播放快腿）
+// 就是十几倍的白等 —— 而单源预算只会砍请求，不会砍条数，条数得在这里夹。
+func TestMusicDLSearcherClampsLimitWhenBudgetPresent(t *testing.T) {
+	var (
+		gotLimit   float64
+		gotSources []string
+	)
+	m := fakeSidecarSearch(t, func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Sources []string `json:"sources"`
+			Limit   float64  `json:"limit"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotLimit = body.Limit
+		gotSources = body.Sources
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "items": []any{}, "errors": map[string]any{}})
+	})
+	s := &MusicDLSearcher{m: m, perPage: 10}
+	ctx := online.WithSourceBudget(context.Background(), 5*time.Second)
+
+	(&musicDLPlatformSearcher{parent: s, platform: "mg"}).Search(ctx, "甲", 1, 20)
+
+	if gotLimit != 1 {
+		t.Errorf("有预算时该只要 1 条，实际发了 limit=%v", gotLimit)
+	}
+	if len(gotSources) != 1 || gotSources[0] != "mg" {
+		t.Errorf("一次请求只该问本平台，实际 %+v", gotSources)
+	}
+}
+
+// 没有预算时按 perPage 走 —— 下载腿要的是「慢而全」，行为不许被快腿改掉。
+func TestMusicDLSearcherKeepsPerPageWithoutBudget(t *testing.T) {
+	var gotLimit float64
+	m := fakeSidecarSearch(t, func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Limit float64 `json:"limit"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotLimit = body.Limit
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "items": []any{}, "errors": map[string]any{}})
+	})
+	s := &MusicDLSearcher{m: m, perPage: 10}
+
+	(&musicDLPlatformSearcher{parent: s, platform: "mg"}).Search(context.Background(), "甲", 1, 20)
+
+	if gotLimit != 10 {
+		t.Errorf("没有预算时该按 perPage=10，实际 limit=%v", gotLimit)
 	}
 }

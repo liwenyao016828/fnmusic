@@ -297,6 +297,42 @@ func (i *Interceptor) bestQualityTrack(ctx context.Context, title, artist string
 	return list[0], true
 }
 
+// searchPlatforms 回答「跨源搜索要问哪些平台」。
+//
+// 池里配的下载源，再加上「洛雪能取链」时那批搜得到、放不出的平台（酷狗/酷我）——
+// 它们的候选会在 tracksFromSongs 里改道成 `lx:kg` / `lx:kw` 去取直链。
+func (i *Interceptor) searchPlatforms() []string {
+	plats := i.downloadSources()
+	if i.lxResolve == nil {
+		return plats
+	}
+	for _, p := range lxOnlyPlatforms {
+		dup := false
+		for _, have := range plats {
+			if have == p {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			plats = append(plats, p)
+		}
+	}
+	return plats
+}
+
+// sourceAccept 是跨源候选**唯一一份**过筛判据：同名 + 同一版录音（时长对得上）。
+//
+// 洛雪候选与平台候选共用它 —— 池里不该有两套匹配语义，那是最容易让用户觉得
+// 「随机抽风」的一类 bug。
+func sourceAccept(title string, wantSec int) func(search.UnifiedSong) bool {
+	return func(s search.UnifiedSong) bool {
+		return sameTitle(s.Name, title) &&
+			// 同名还不够：还要是**同一版录音**（时长对得上）
+			durationMatches(wantSec, durationSeconds(s))
+	}
+}
+
 // rankedSources 把池里同名的候选**按优先级排成一列**，而不是只挑一条。
 //
 // 为什么要一整列：某一个源坏了（解析不出直链 / 下下来不是音频 / CDN 挂了）不该让
@@ -304,23 +340,7 @@ func (i *Interceptor) bestQualityTrack(ctx context.Context, title, artist string
 //
 // 返回空 = 池里没有同名同版录音（或池是空的）→ 调用方回落到曲目自己平台。
 func (i *Interceptor) rankedSources(ctx context.Context, title, artist string, wantSec int) []online.Track {
-	plats := i.downloadSources()
-	// 洛雪能取链时，把「搜得到、放不出」的平台（酷狗/酷我）也纳入搜索：
-	// 它们的候选会改道 `lx:kg` / `lx:kw` 去取直链（见 linkLxOnly）。
-	if i.lxResolve != nil {
-		for _, p := range lxOnlyPlatforms {
-			dup := false
-			for _, have := range plats {
-				if have == p {
-					dup = true
-					break
-				}
-			}
-			if !dup {
-				plats = append(plats, p)
-			}
-		}
-	}
+	plats := i.searchPlatforms()
 	keyword := strings.TrimSpace(title + " " + artist)
 	// 池空 = musicdl 那批平台一个都没有、**而且**洛雪源也没接 —— 那就一次搜索都不发。
 	// （洛雪没接时这个条件与改动前完全一致：len(plats)==0 就直接返回。）
@@ -364,13 +384,7 @@ func (i *Interceptor) rankedSources(ctx context.Context, title, artist string, w
 		return nil
 	}
 
-	// 过筛的判据只有**这一份**：洛雪候选与平台候选共用它，池里不该有两套匹配语义。
-	accept := func(s search.UnifiedSong) bool {
-		return sameTitle(s.Name, title) &&
-			// 同名还不够：还要是**同一版录音**（时长对得上）
-			durationMatches(wantSec, durationSeconds(s))
-	}
-
+	accept := sourceAccept(title, wantSec)
 	var matched []search.UnifiedSong
 	for _, songs := range results {
 		for _, s := range songs {
@@ -385,6 +399,14 @@ func (i *Interceptor) rankedSources(ctx context.Context, title, artist string, w
 			matched = append(matched, s)
 		}
 	}
+	return i.tracksFromSongs(matched)
+}
+
+// tracksFromSongs 把过筛后的候选排成一列 online.Track（按音质优先级）。
+//
+// 下载（要最高档）与试听兜底（先到先用）共用这一段：改道、去重、补档位的口径
+// 只能有一份，否则两条路会各错各的。
+func (i *Interceptor) tracksFromSongs(matched []search.UnifiedSong) []online.Track {
 	ranked := sortByPreference(matched)
 	out := make([]online.Track, 0, len(ranked))
 	seen := make(map[string]bool, len(ranked))

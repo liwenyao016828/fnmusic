@@ -347,8 +347,49 @@ func TestSearchSlowSourceDoesNotFailOthers(t *testing.T) {
 	if m.SourceCooldownRemaining("mg") != 0 {
 		t.Fatal("按时返回的源不该进冷却")
 	}
+	// 超预算 ≠ 源坏了：快腿只给 5s，而一个正常但慢的源（实测咪咕 12.7s）
+	// 当然回不来。把它拉黑会连带让下载腿也问不到它 —— 所以这种「没等够」
+	// 不记失败，也不进冷却（见 searchOne 的 wasLate）。
+	if got := m.SourceCooldownRemaining("kw"); got != 0 {
+		t.Fatalf("只是超预算的源不该被拉黑，却进了 %v 冷却", got)
+	}
+}
+
+// TestSearchMarksSourceFailedOnSidecarError 补上另一半：**源自己报错**必须记失败。
+// 否则上面那条「超预算不记失败」就成了「什么错都不记」，坏源永远不会被跳过。
+func TestSearchMarksSourceFailedOnSidecarError(t *testing.T) {
+	m := fakeSidecar(t, func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Sources []string `json:"sources"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		src := ""
+		if len(body.Sources) > 0 {
+			src = body.Sources[0]
+		}
+		if src == "kw" {
+			// sidecar 明确说这个源这次不可用（不是超时）。
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":     true,
+				"items":  []any{},
+				"errors": map[string]any{"kw": map[string]any{"kind": "unavailable", "message": "风控"}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok": true,
+			"items": []map[string]any{{
+				"id": src + ":1", "source": src, "platform_id": "1",
+				"title": "海屿你", "download_url": "https://cdn.invalid/1.mp3", "ext": "mp3",
+			}},
+			"errors": map[string]any{},
+		})
+	})
+	if _, err := m.SearchWithBudget(context.Background(), "海屿你", []string{"mg", "kw"}, 1, 3*time.Second); err != nil {
+		t.Fatalf("有源成功时不该整体报错：%v", err)
+	}
 	if m.SourceCooldownRemaining("kw") == 0 {
-		t.Fatal("超时的源该进冷却")
+		t.Fatal("源自己报不可用时该进冷却")
 	}
 }
 

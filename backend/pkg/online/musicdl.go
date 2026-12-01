@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -513,10 +515,15 @@ func (m *MusicDL) search(ctx context.Context, keyword string, sources []string, 
 	// 渠道整体看起来「全是红的」。拆开之后，慢的只罚它自己。
 	//
 	// 并发度不变：每个源一个 goroutine，总耗时仍 ≈ 最慢那个源，不会因为拆开变慢。
+	// budgeted 表示这个 timeout 是**我们自己的耐心**（探测腿 / 播放快腿），
+	// 而不是源本来就该有的上限。它决定「没回来」要不要记到源头上 —— 见 searchOne。
+	budgeted := budget > 0 && budget < musicdlSearchTimeout
+
 	var (
 		mu     sync.Mutex
 		items  []MusicDLSong
 		failed int
+		late   int
 		wg     sync.WaitGroup
 	)
 	wg.Add(len(ask))
@@ -524,16 +531,24 @@ func (m *MusicDL) search(ctx context.Context, keyword string, sources []string, 
 		src := src
 		go func() {
 			defer wg.Done()
-			got, ok := m.searchOne(ctx, keyword, src, limit, timeout)
+			got, ok, wasLate := m.searchOne(ctx, keyword, src, limit, timeout, budgeted)
 			mu.Lock()
 			defer mu.Unlock()
 			items = append(items, got...)
-			if !ok {
+			switch {
+			case ok:
+			case wasLate:
+				late++
+			default:
 				failed++
 			}
 		}()
 	}
 	wg.Wait()
+
+	if late > 0 {
+		m.logf("[MUSICDL] %d/%d 个源在 %s 预算内没回来（不记失败）", late, len(ask), timeout)
+	}
 
 	if failed == len(ask) && len(items) == 0 {
 		return nil, fmt.Errorf("musicdl 的 %d 个源全部不可用", failed)
@@ -545,15 +560,24 @@ func (m *MusicDL) search(ctx context.Context, keyword string, sources []string, 
 //
 // ok=false 表示这个源这次没成（超时 / 报错）；返回的条目照样交给调用方 ——
 // sidecar 偶尔会把别的源的条目混进来，这里按平台滤掉，与搜索层的口径一致。
-func (m *MusicDL) searchOne(ctx context.Context, keyword, src string, limit int, timeout time.Duration) ([]MusicDLSong, bool) {
+//
+// 第三个返回值 wasLate = 「只是我们没等够」，不是源坏了。两者的区别很重要：
+// 播放快腿只给每个源 5s（用户点下播放要立刻出声），而一个**正常但慢**的源
+// （实测咪咕 limit=1 要 12.7s）在 5s 里当然回不来。如果这也算失败，它会被
+// 拉进 2→4→8→15 分钟的冷却，连带**下载腿**也问不到它 —— 而下载恰恰要慢而全，
+// 咪咕那边往往是唯一能给无损的那条。所以只有「源自己报错」才记失败。
+func (m *MusicDL) searchOne(ctx context.Context, keyword, src string, limit int, timeout time.Duration, budgeted bool) (songs []MusicDLSong, ok bool, wasLate bool) {
 	payload := map[string]any{"keyword": keyword, "sources": []string{src}}
 	if limit > 0 {
 		payload["limit"] = limit
 	}
 	var resp musicdlSearchResp
 	if err := m.postJSON(ctx, "/search", payload, &resp, timeout); err != nil {
+		if budgeted && isDeadline(err) {
+			return nil, false, true
+		}
 		m.markSourceFailed(src, err.Error())
-		return nil, false
+		return nil, false, false
 	}
 
 	out := make([]MusicDLSong, 0, len(resp.Items))
@@ -574,11 +598,27 @@ func (m *MusicDL) searchOne(ctx context.Context, keyword, src string, limit int,
 			m.logf("[MUSICDL] 搜索源 %s 当前不可用：%v", src, e)
 		}
 		m.markSourceFailed(src, e.Message)
-		return out, false
+		return out, false, false
 	}
 
 	m.markSourceOK(src)
-	return out, true
+	return out, true, false
+}
+
+// isDeadline 判断这次失败是不是「时间到了」而不是「源报错」。
+//
+// Go 的 HTTP 超时有好几种包法：per-request 的 context.DeadlineExceeded、
+// http.Client.Timeout 造的 *url.Error{Timeout:true}、以及底层的
+// os.ErrDeadlineExceeded。三种都算。
+func isDeadline(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 // MusicDLQuery 是「要解析哪一条」。

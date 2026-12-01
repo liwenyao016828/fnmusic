@@ -2,7 +2,9 @@ package intercept
 
 import (
 	"context"
+	"sync"
 	"testing"
+	"time"
 
 	"fn-lx-player/pkg/online"
 	"fn-lx-player/pkg/search"
@@ -143,5 +145,96 @@ func TestPlaybackFallbackKeepsPlayingWhenTierUnknown(t *testing.T) {
 	}
 	if used.Platform != "mg" {
 		t.Errorf("应取 mg，得到 %s/%s", used.Platform, used.PlatformID)
+	}
+}
+
+// ── 快腿（rankedSourcesFast）──────────────────────────────────────────
+//
+// 这一组盯的是「跨源兜底要不要等最慢的源」。真机实测（2026-12-01，NAS 上
+// 逐源打 sidecar、每源 1 条）差得离谱：bodian 0.7s、xmfwav 1.1s、mitu 2.6s，
+// 而 bi 45s 才超时、kw 根本不返回。慢腿的 `wg.Wait()` 是「等最慢的那一个」，
+// 于是 12s 的兜底预算被一两个坏源吃到干净，兜底恒空 —— dl 渠道在播放这条路上
+// 等于没接。快腿的契约因此有三条：慢源不许拖住已拿到的候选、每个源都带单源
+// 预算、一个能播的都没有时如实返回空。
+
+func fastLegHarness(t *testing.T, platforms ...string) *harness {
+	t.Helper()
+	h := newHarness(t)
+	h.it.cfg.DownloadSources = func() []string { return platforms }
+	return h
+}
+
+func TestRankedSourcesFastReturnsBeforeSlowSource(t *testing.T) {
+	h := fastLegHarness(t, "mg", "kw")
+	h.it.searcherCtx = func(ctx context.Context, _ string, platform string, _, _ int) []search.UnifiedSong {
+		if platform == "kw" {
+			// 真机实测酷我这条链路几十秒都不回；这里压到 3s，够证明「没等它」。
+			select {
+			case <-time.After(3 * time.Second):
+			case <-ctx.Done():
+			}
+			return nil
+		}
+		return []search.UnifiedSong{
+			{ID: "mg-1", Songmid: "mg-1", Name: "甲", Singer: "A", Source: "mg", Duration: 200, Quality: "320k"},
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	start := time.Now()
+	got := h.it.rankedSourcesFast(ctx, "甲", "A", 200)
+	elapsed := time.Since(start)
+
+	if len(got) != 1 || got[0].Platform != "mg" {
+		t.Fatalf("应拿到 mg 的候选，得到 %+v", got)
+	}
+	// 宽限 1.2s + 调度余量；慢源的 3s 一定还在睡。
+	if elapsed > 2500*time.Millisecond {
+		t.Errorf("快源早就回来了，却等了 %v —— 慢源又把整次兜底拖住了", elapsed)
+	}
+}
+
+func TestRankedSourcesFastCarriesPerSourceBudget(t *testing.T) {
+	h := fastLegHarness(t, "mg", "kw")
+	var (
+		mu   sync.Mutex
+		seen []time.Duration
+	)
+	h.it.searcherCtx = func(ctx context.Context, _ string, _ string, _, _ int) []search.UnifiedSong {
+		if d, ok := online.SourceBudget(ctx); ok {
+			mu.Lock()
+			seen = append(seen, d)
+			mu.Unlock()
+		}
+		return nil
+	}
+
+	h.it.rankedSourcesFast(context.Background(), "甲", "A", 200)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 2 {
+		t.Fatalf("两个源都该拿到单源预算，实际只有 %d 个：%v", len(seen), seen)
+	}
+	for _, d := range seen {
+		if d != fbSourceBudget {
+			t.Errorf("单源预算应是 %v，得到 %v", fbSourceBudget, d)
+		}
+	}
+}
+
+func TestRankedSourcesFastReturnsNilWhenNothingMatches(t *testing.T) {
+	h := fastLegHarness(t, "mg")
+	h.it.searcherCtx = func(context.Context, string, string, int, int) []search.UnifiedSong {
+		return []search.UnifiedSong{
+			// 同名不同版（时长差太多）：不许当成同一首歌。
+			{ID: "mg-9", Songmid: "mg-9", Name: "甲", Singer: "A", Source: "mg", Duration: 95, Quality: "320k"},
+		}
+	}
+
+	if got := h.it.rankedSourcesFast(context.Background(), "甲", "A", 200); len(got) != 0 {
+		t.Fatalf("没有同版录音时应返回空，得到 %+v", got)
 	}
 }
