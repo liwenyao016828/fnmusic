@@ -14,7 +14,8 @@
         <div v-if="isLive && item?.path" class="mt-1 break-all font-mono text-[10px] text-[var(--ys-text-aux)]">{{ item.path }}</div>
       </div>
 
-      <!-- 普通修复可编辑关键词；Live 只展示服务端核验过的原版录音，绝不走普通搜索/预检。 -->
+      <!-- 普通修复可编辑关键词；Live 展示的是服务端给的两类候选：网易云核验过的原唱版
+           （排在最上面）和按同名同版匹配到的其他渠道录音（带「同名同版」标记）。 -->
       <div v-if="!isLive" class="flex items-center gap-2">
         <input
           v-model="keyword"
@@ -35,7 +36,7 @@
         <Loader2 class="h-3.5 w-3.5 animate-spin" />正在核验原版录音…
       </div>
       <div v-else-if="isLive && !rows.length && !errorText" class="ys-empty">
-        {{ lastResult ? '替换已完成。可以关闭抽屉查看结果。' : '没有找到符合条件的原版录音。这里仅显示服务端核验通过的原始录音；可以稍后重试或保留当前文件。' }}
+        {{ lastResult ? '替换已完成。可以关闭抽屉查看结果。' : '没有找到可替换的录音。上面这些候选里，带「同名同版」标记的是按歌名 / 歌手 / 时长匹配来的，没有原唱核验；也可以稍后重试或保留当前文件。' }}
         <button v-if="!lastResult" type="button" class="ys-btn ys-btn-sm mt-2" :disabled="searching || replacing" @click="loadLiveCandidates">重新核验</button>
       </div>
 
@@ -66,59 +67,81 @@
       </div>
       <ul v-else class="divide-y divide-[var(--ys-border)]">
         <li v-for="c in rows" :key="c.key">
-          <button
-            type="button"
-            class="flex w-full items-center gap-2.5 py-2 text-left ys-press"
-            :class="probeDead(c) ? 'opacity-50' : ''"
-            :disabled="replacing || searching || (!isLive && probeDead(c))"
-            :title="probeDead(c) ? `这个版本用不了：${c.probe.reason}` : ''"
-            @click="pick(c)"
-          >
-            <img
-              v-if="c.cover"
-              :src="c.cover"
-              alt=""
-              class="h-9 w-9 shrink-0 rounded-[6px] object-cover"
-              loading="lazy"
-              referrerpolicy="no-referrer"
-              @error="$event.target.style.display = 'none'"
+          <div class="flex items-center gap-1.5">
+            <!-- 试听：只放音，不勾选替换。单独按钮，避免和整行的「选中这一版」抢点击 -->
+            <button
+              v-if="candidatePlayer"
+              type="button"
+              class="ys-btn ys-btn-ghost h-9 w-9 shrink-0 !p-0"
+              :disabled="replacing || candidateResolving(c)"
+              :title="candidatePlayLabel(c)"
+              :aria-label="`${candidatePlayLabel(c)}《${c.name}》`"
+              @click="playCandidate(c)"
             >
-            <span v-else class="h-9 w-9 shrink-0 rounded-[6px] bg-[var(--ys-surface-sunken)]" />
-            <span class="min-w-0 flex-1">
-              <span class="flex min-w-0 items-center gap-1.5">
-                <span class="ys-cell min-w-0 text-[12px] font-medium text-[var(--ys-text)]">{{ c.name || '（无标题）' }}</span>
-                <!-- 原唱 / 翻唱：跟随主题色（--ys-accent-* 那一族，换主题自动跟着变） -->
-                <span
-                  v-if="c.version"
-                  class="shrink-0 rounded-full px-1.5 py-[1px] text-[10px] leading-[15px]"
-                  :class="c.version === '原唱'
-                    ? 'bg-[var(--ys-accent-soft)] text-[var(--ys-accent)]'
-                    : 'bg-[var(--ys-surface-sunken)] text-[var(--ys-text-muted)]'"
-                >{{ c.version }}</span>
+              <Loader2 v-if="candidateResolving(c)" class="h-4 w-4 animate-spin" />
+              <Pause v-else-if="candidatePlaying(c)" class="h-4 w-4" />
+              <Play v-else class="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              class="flex min-w-0 flex-1 items-center gap-2.5 py-2 text-left ys-press"
+              :class="probeDead(c) ? 'opacity-50' : ''"
+              :disabled="replacing || searching || (!isLive && probeDead(c))"
+              :title="probeDead(c) ? `这个版本用不了：${c.probe.reason}` : ''"
+              @click="pick(c)"
+            >
+              <img
+                v-if="c.cover"
+                :src="c.cover"
+                alt=""
+                class="h-9 w-9 shrink-0 rounded-[6px] object-cover"
+                loading="lazy"
+                referrerpolicy="no-referrer"
+                @error="$event.target.style.display = 'none'"
+              >
+              <span v-else class="h-9 w-9 shrink-0 rounded-[6px] bg-[var(--ys-surface-sunken)]" />
+              <span class="min-w-0 flex-1">
+                <span class="flex min-w-0 items-center gap-1.5">
+                  <span class="ys-cell min-w-0 text-[12px] font-medium text-[var(--ys-text)]">{{ c.name || '（无标题）' }}</span>
+                  <!-- 原唱 / 翻唱：跟随主题色（--ys-accent-* 那一族，换主题自动跟着变） -->
+                  <span
+                    v-if="c.version"
+                    class="shrink-0 rounded-full px-1.5 py-[1px] text-[10px] leading-[15px]"
+                    :class="c.version === '原唱'
+                      ? 'bg-[var(--ys-accent-soft)] text-[var(--ys-accent)]'
+                      : 'bg-[var(--ys-surface-sunken)] text-[var(--ys-text-muted)]'"
+                  >{{ c.version }}</span>
+                  <!-- 同名同版：这一行没有做原唱核验，是按歌名/歌手/时长匹配来的 -->
+                  <span
+                    v-if="c.verified === false"
+                    class="shrink-0 rounded-full bg-[var(--ys-surface-sunken)] px-1.5 py-[1px] text-[10px] leading-[15px] text-[var(--ys-text-muted)]"
+                    :title="c.note || '按同名同版匹配，没有原唱核验'"
+                  >同名同版</span>
+                </span>
+                <span class="ys-cell block text-[11px] text-[var(--ys-text-muted)]">
+                  {{ [c.singer, c.album].filter(Boolean).join(' · ') || '—' }}
+                </span>
+                <span v-if="c.version === '翻唱' && c.originalArtist" class="ys-cell block text-[11px] text-[var(--ys-text-muted)]" :title="`平台标注原唱：${c.originalArtist}`">
+                  原唱：{{ c.originalArtist }}
+                </span>
+                <!-- 预检说这条用不了：把原因摆出来，别让用户点了才知道 -->
+                <span v-if="probeDead(c)" class="mt-0.5 block text-[11px] text-[var(--ys-danger)]">
+                  {{ c.probe.reason || '这个版本取不到直链' }}
+                </span>
               </span>
-              <span class="ys-cell block text-[11px] text-[var(--ys-text-muted)]">
-                {{ [c.singer, c.album].filter(Boolean).join(' · ') || '—' }}
+              <span class="shrink-0 text-right text-[11px] leading-tight ys-num">
+                <span class="block text-[var(--ys-text)]">{{ platformLabel(c.platform) }} · {{ qualityLabel(c.quality) }}</span>
+                <span class="block text-[var(--ys-text-muted)]">
+                  {{ formatDuration(c.durationSec) }}<template v-if="c.sizeBytes"> · {{ formatSize(c.sizeBytes) }}</template>
+                </span>
               </span>
-              <span v-if="c.version === '翻唱' && c.originalArtist" class="ys-cell block text-[11px] text-[var(--ys-text-muted)]" :title="`平台标注原唱：${c.originalArtist}`">
-                原唱：{{ c.originalArtist }}
-              </span>
-              <!-- 预检说这条用不了：把原因摆出来，别让用户点了才知道 -->
-              <span v-if="probeDead(c)" class="mt-0.5 block text-[11px] text-[var(--ys-danger)]">
-                {{ c.probe.reason || '这个版本取不到直链' }}
-              </span>
-            </span>
-            <span class="shrink-0 text-right text-[11px] leading-tight ys-num">
-              <span class="block text-[var(--ys-text)]">{{ platformLabel(c.platform) }} · {{ qualityLabel(c.quality) }}</span>
-              <span class="block text-[var(--ys-text-muted)]">
-                {{ formatDuration(c.durationSec) }}<template v-if="c.sizeBytes"> · {{ formatSize(c.sizeBytes) }}</template>
-              </span>
-            </span>
-          </button>
+            </button>
+          </div>
           <div
             v-if="armedKey === c.key"
             class="mb-2 rounded-[var(--ys-radius-control)] border border-[var(--ys-danger)] px-2.5 py-2 text-[11px]"
           >
-            <span class="text-[var(--ys-text)]">{{ isLive ? '确认用这个原版录音替换当前 Live 文件？原文件会移到回收站，可按下方路径找回。' : '用这个版本覆盖原文件？原文件会被直接替换，不保留旧的那份。' }}</span>
+            <span class="text-[var(--ys-text)]">{{ confirmHint(c) }}</span>
             <span class="mt-1.5 flex gap-2">
               <button class="ys-btn ys-btn-danger ys-btn-sm" :disabled="replacing" @click="confirmReplace(c)">
                 <Loader2 v-if="replacing" class="h-3.5 w-3.5 animate-spin" />
@@ -140,7 +163,7 @@
 
     <template #footer>
       <p class="text-[11px] leading-relaxed text-[var(--ys-text-muted)]">
-        {{ isLive ? '只替换你确认的这一首。原文件会移到曲目原目录下的 .tidy_trash 子目录；需要恢复时可按下方回收站路径找回。替换结果以服务端返回为准。' : '换掉的是文件本身：扩展名、码率、时长都以新文件为准。原来的坏文件不另存 —— 要保险的话，先在「快照」段拍一张。' }}
+        {{ isLive ? '只替换你确认的这一首。原文件会移到曲目原目录下的 .tidy_trash 子目录；需要恢复时可按下方回收站路径找回。替换结果以服务端返回为准。带「同名同版」标记的行没有原唱核验，是按歌名 / 歌手 / 时长匹配来的，排在最上面的是网易云核验过的原唱版。' : '换掉的是文件本身：扩展名、码率、时长都以新文件为准。原来的坏文件不另存 —— 要保险的话，先在「快照」段拍一张。' }}
       </p>
     </template>
   </SideSheet>
@@ -157,8 +180,8 @@
  * 复用 `/api/search`（source=all）而不是新开搜索接口：它已经把原生四个平台
  * 和 musicdl 外挂源并起来了；`songmid` 才是平台内 id，传给后端才取得到流。
  */
-import { computed, ref, watch } from 'vue'
-import { Loader2 } from 'lucide-vue-next'
+import { computed, inject, ref, watch } from 'vue'
+import { Loader2, Pause, Play } from 'lucide-vue-next'
 import SideSheet from './SideSheet.vue'
 import InlineNotice from './InlineNotice.vue'
 import { LiveReplaceAPI, RepairAPI, SearchAPI } from '../api/client'
@@ -180,6 +203,61 @@ const props = defineProps({
 })
 const emit = defineEmits(['update:modelValue', 'replaced', 'busy-change'])
 const isLive = computed(() => props.mode === 'live')
+
+/**
+ * 试听（2026-12-06 用户要求：搜出来的歌要能先听一下）。
+ *
+ * 播放器只有底部那一套（App.vue provide 下来的 playSong）。抽屉不自己造 <audio>：
+ * 两个播放器会两首同时响，还会和全局的上一首 / 下一首、音量、进度脱节。
+ * 取不到就如实报失败 —— 见 playSong 的 exactVersion 注释。
+ */
+const candidatePlayer = inject('repairCandidatePlayer', null)
+
+function candidateId(c) {
+  return `repair-candidate:${c['key']}`
+}
+
+function isCurrentCandidate(c) {
+  return candidatePlayer?.currentSong.value?.id === candidateId(c)
+}
+
+function candidateResolving(c) {
+  return isCurrentCandidate(c) && candidatePlayer.isResolving.value
+}
+
+function candidatePlaying(c) {
+  return isCurrentCandidate(c) && candidatePlayer.isPlaying.value
+}
+
+function candidatePlayLabel(c) {
+  if (candidateResolving(c)) return '正在取链'
+  return candidatePlaying(c) ? '暂停试听' : '播放试听'
+}
+
+function playCandidate(c) {
+  if (!candidatePlayer) return
+  if (candidatePlaying(c)) {
+    candidatePlayer.togglePlay()
+    return
+  }
+  candidatePlayer.playSong({
+    song: {
+      id: candidateId(c),
+      // 洛雪源的 platform 形如 `lx:wy`，取链只认裸平台；外挂源本来就带平台键，直接透传
+      source: String(c.platform || '').replace(/^lx:/i, ''),
+      songmid: c.platformId,
+      name: c.name,
+      singer: c.singer,
+      album: c.album,
+      cover: c.cover,
+      quality: c.quality,
+      qualitys: c.qualitys,
+      duration: c.durationSec,
+      album_mid: c.albumMid,
+      hash: c.hash,
+    },
+  }, { exactVersion: true })
+}
 
 /** 只检前多少个候选：后端上限 40，排序已把最可能的放最前面，再多也没人看。 */
 const PROBE_LIMIT = 40
@@ -272,6 +350,20 @@ function probeDead(c) {
 }
 
 /**
+ * 点「确认替换」时那句问话。
+ *
+ * Live 模式要区分候选的身份：网易云核验过的原唱版，和按同名同版匹配来的行 ——
+ * 后者是覆盖写本地文件，用户必须知道这一下没有原唱核验兜着。
+ */
+function confirmHint(c) {
+  if (!isLive.value) return '用这个版本覆盖原文件？原文件会被直接替换，不保留旧的那份。'
+  if (c && c.verified === false) {
+    return '这条是按歌名 / 歌手 / 时长匹配到的，没有原唱核验 —— 确认用它替换当前 Live 文件？原文件会移到回收站，可按下方路径找回。'
+  }
+  return '确认用这个原版录音替换当前 Live 文件？原文件会移到回收站，可按下方路径找回。'
+}
+
+/**
  * 对候选做可用性预检（用户要求「提前检测列表中的歌曲是否可用」）。
  *
  * 为什么不在 search() 里同步等：预检最坏要几秒（后端 8 并发、每条约 5 秒），
@@ -330,8 +422,13 @@ async function loadLiveCandidates() {
     const data = res.data || {}
     liveRevision.value = String(data.revision || '')
     liveBefore.value = data.before || null
-    // 这里只展示服务端核验的版本，不再走普通搜索或预检。
-    rows.value = candidateRows(Array.isArray(data.list) ? data.list : [], 0, { keyword: it.base_title })
+    // 这里只展示服务端给的候选：核验过的原唱版 + 同名同版匹配到的其他渠道录音，
+    // 不再走普通搜索或预检（Live 是覆盖写，不能拿搜索结果直接顶上去）。
+    const list = candidateRows(Array.isArray(data.list) ? data.list : [], 0, { keyword: it.base_title })
+    // 核验过的排最前：这是「敢不敢覆盖」的依据，不该被音质/匹配度挤到下面。
+    // Array#sort 是稳定的，所以组内仍按 candidateRows 的排序。
+    if (isLive.value) list.sort((a, b) => (b.verified ? 1 : 0) - (a.verified ? 1 : 0))
+    rows.value = list
   } catch (e) {
     if (generation === requestGeneration) errorText.value = failText('获取原版录音', e, '没有找到可用的原版录音，可以稍后重试')
   } finally {

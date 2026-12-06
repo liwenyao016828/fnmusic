@@ -80,13 +80,13 @@ func (i *Interceptor) handleStream(w http.ResponseWriter, r *http.Request) bool 
 		var fetchErr error
 		resp, closeMedia, fetchErr = i.openPlaybackMedia(ctx, r, candidate, link, track.Duration)
 		if fetchErr != nil {
-			i.logf("[INTERCEPT] 试听流不可用 %s：%v", candidate.RealID(), fetchErr)
+			i.logf("[INTERCEPT] 试听流不可用 %s（%s）：%v", trackLabel(track.Title, track.Artist()), candidate.Platform, fetchErr)
 		}
 		return fetchErr == nil
 	})
 	if err != nil {
-		i.logf("[INTERCEPT] 在线取流失败 %s（%s/%s）：%v",
-			fake, track.Platform, track.PlatformID, err)
+		i.logf("[INTERCEPT] 在线取流失败 %s（%s）：%v",
+			trackLabel(track.Title, track.Artist()), track.Platform, err)
 		// 404 + 固定文案：官方客户端对非 2xx 的处理就是「这首歌播不了」，
 		// 给一个它认识的形状，别让它去解析我们自定义的错误体。
 		writeJSON(w, http.StatusNotFound, map[string]any{
@@ -106,8 +106,8 @@ func (i *Interceptor) handleStream(w http.ResponseWriter, r *http.Request) bool 
 			Quality:  playbackTierOf(res, used),
 		}
 		if i.setNowPlaying(fake, np) {
-			i.logf("[INTERCEPT] 试听取音 %s：%s · %s · %s（%s）",
-				fake, np.From, np.Channel, np.Quality, res.Format)
+			i.logf("[INTERCEPT] 试听取音 %s（guid %s）：%s · %s · %s（%s）",
+				trackLabel(track.Title, track.Artist()), shortID(fake), np.From, np.Channel, np.Quality, res.Format)
 		}
 	}
 	i.proxyMedia(w, r, used, fake, res, resp)

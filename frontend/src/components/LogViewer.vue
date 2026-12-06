@@ -376,14 +376,34 @@ async function loadTasks() {
     }
   }
 
+  /** 计数类字段可能是数字，也可能是数组/对象（兼容老记录），一律折成数字。 */
+  function numOf(v) {
+    const n = countOf(v)
+    return n
+  }
+  function countOf(v) {
+    if (Array.isArray(v)) return v.length
+    if (typeof v === 'number') return v
+    if (v && typeof v === 'object') {
+      // 有的老记录把它写成 { count: n } 之类
+      if (typeof v.count === 'number') return v.count
+      if (typeof v.length === 'number') return v.length
+      return Object.keys(v).length
+    }
+    return 0
+  }
+
   if (push.status === 'fulfilled') {
     for (const r of push.value?.data?.runs || []) {
       const res = r.result || {}
       const counts = []
-      if (res.total) counts.push(`来源 ${res.total} 首`)
-      if (res.matched) counts.push(`匹配 ${res.matched} 首`)
-      if (res.added) counts.push(`入歌单 ${res.added} 首`)
-      if (res.missing) counts.push(`缺 ${res.missing} 首`)
+      if (res.total) counts.push(`来源 ${numOf(res.total)} 首`)
+      if (res.matched) counts.push(`匹配 ${numOf(res.matched)} 首`)
+      if (res.added) counts.push(`入歌单 ${numOf(res.added)} 首`)
+      // missing 是**数组**（每条缺的曲目一个对象），直接拼进模板字符串会变成
+      // 「缺 [object Object],[object Object],…」—— 2026-12-03 用户截图就是这么来的。
+      const missing = countOf(res.missing)
+      if (missing) counts.push(`缺 ${missing} 首`)
       // push 的 started_at 是 Unix 秒（绝对时刻明确），走通用的 fmtTime 即可；
       // 但旧数据万一混进来的是 naive ISO，fmtServerDateTime 按 UTC 解析也不会错。
       out.push({

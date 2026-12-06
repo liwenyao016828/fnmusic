@@ -275,16 +275,26 @@
                   <span v-if="rowBusy(row)" class="animate-pulse rounded bg-blue-50 px-1.5 py-0.5 text-[10px] text-blue-600">处理中</span>
                 </div>
               </div>
-              <button
-                class="ys-btn ys-btn-sm shrink-0"
-                :disabled="!!busyKey || runAllBusy || (!row.download && !row.fnos)"
-                :title="row.download
-                  ? '立刻检查一遍有没有新歌，并把缺的直接下到本地曲库'
-                  : '立刻检查一遍有没有新歌（没勾「下载到本地曲库」，只登记不下载）'"
-                @click.stop="runRow(row)"
-              >
-                {{ rowBusy(row) ? '执行中…' : (row.download ? '执行并下载' : '立即执行') }}
-              </button>
+              <div class="flex shrink-0 flex-col items-end gap-1">
+                <button
+                  class="ys-btn ys-btn-sm shrink-0"
+                  :disabled="!!busyKey || runAllBusy || (!row.download && !row.fnos)"
+                  :title="row.download
+                    ? '立刻检查一遍有没有新歌，并把缺的直接下到本地曲库'
+                    : '立刻检查一遍有没有新歌（没勾「下载到本地曲库」，只登记不下载）'"
+                  @click.stop="runRow(row)"
+                >
+                  {{ rowBusy(row) ? '执行中…' : (row.download ? '执行并下载' : '立即执行') }}
+                </button>
+                <!-- 只停这一轮：不关订阅，下一轮照常。跑完/队列空了就自动消失 -->
+                <button
+                  v-if="isRoundActive(row)"
+                  class="text-[10px] leading-none text-[var(--ys-text-aux)] underline decoration-dotted underline-offset-2 transition-colors hover:text-[var(--ys-danger)] disabled:opacity-50"
+                  :disabled="stoppingRoundKey === row.key"
+                  :title="'只停这一轮：不再补下新的歌，订阅本身保持开启（下一轮照常）。已交给下载队列的任务可能还会收尾'"
+                  @click.stop="stopRowRun(row)"
+                >{{ stoppingRoundKey === row.key ? '正在停止…' : '停止本轮' }}</button>
+              </div>
             </div>
 
             <!-- 一行灰字：间隔 · 歌单 · 上次发现（异常时补原因） -->
@@ -802,9 +812,9 @@ import { submitSubscriptionBatch } from '../services/subscriptionBatch'
 
 const {
   subscriptions, fnosConnected, apiSourceCount, pushRuns,
-  fillingKey, fillProgress, busyKey,
+  fillingKey, fillProgress, busyKey, stoppingRoundKey,
   fillRow, fillHint,
-  stopPushOnly, runRow, removeRow, saveRowSettings,
+  stopPushOnly, stopRowRun, isRoundActive, runRow, removeRow, saveRowSettings,
   createLinkSubscriptions, createAccountTask,
   reloadAll, loadPushRuns, loadFnosStatus, loadApiSourceCount,
 } = pushEngine

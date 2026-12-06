@@ -291,8 +291,12 @@ func (r lxResolver) resolveOneRaw(ctx context.Context, id, title, artist, tier s
 	// 而且第一个给 128k 就再无机会拿到第二个能给的无损。
 	if r.i.lxResolveAll != nil {
 		scripts := r.i.lxScriptNames()
+		// 记账要在**发请求之前**：中途超时/取消的脚本也算被问过，
+		// 否则老是拖到超时的脚本成功率永远是满分（见 lxscriptstats.go）。
+		r.i.lxNoteAsked(scripts)
 		cands, err := r.i.lxResolveAll(ctx, r.src, info, tier, scripts)
 		if err == nil {
+			r.i.lxNoteCandidates(cands)
 			return r.i.pickLxCandidate(r.src, id, info, tier, scripts, cands)
 		}
 		// 轮询整体失败不直接放弃：宿主可能是老版本（不认 collect，回 502），
@@ -300,7 +304,7 @@ func (r lxResolver) resolveOneRaw(ctx context.Context, id, title, artist, tier s
 		if r.i.lxResolve == nil {
 			return nil, err
 		}
-		r.i.logf("[INTERCEPT] 洛雪轮询取链失败，退回单条问一次：%s/%s %v", r.src, id, err)
+		r.i.logf("[INTERCEPT] 洛雪轮询取链失败（%s），退回单条问一次：%s/%s %v", trackLabel(title, artist), r.src, shortID(id), err)
 	}
 
 	url, size, err := r.i.lxResolve(ctx, r.src, info, tier)
@@ -320,6 +324,8 @@ func (r lxResolver) resolveOneRaw(ctx context.Context, id, title, artist, tier s
 }
 
 // lxScriptNames 取用户选中且在排序里的洛雪音源脚本名（nil = 没接这条线）。
+//
+// 自动模式下再收一道：只留成功率最高的前 N 个（见 lxscriptstats.go）。
 func (i *Interceptor) lxScriptNames() []string {
 	if i == nil || i.lxSourceNames == nil {
 		return nil
@@ -333,7 +339,7 @@ func (i *Interceptor) lxScriptNames() []string {
 			out = append(out, n)
 		}
 	}
-	return out
+	return i.pickLxScripts(out)
 }
 
 // lxHonestTier 把「脚本声称的档位」校正成**实际**档位（两道诚实判据）。
@@ -347,7 +353,9 @@ func (i *Interceptor) lxHonestTier(src, id string, info map[string]any, tier, ur
 		actual = online.Tier320k
 	}
 	if fixed, why := lxTierFromSize(size, lxDurationOf(info), actual); fixed != actual {
-		i.logf("[INTERCEPT] 洛雪档位按实测校正：%s/%s 声明 %s → 按 %s（%s）", src, id, actual, fixed, why)
+		name, _ := info["name"].(string)
+		singer, _ := info["singer"].(string)
+		i.logf("[INTERCEPT] 洛雪档位按实测校正：%s（%s）声明 %s → 按 %s（%s）", trackLabel(name, singer), src, actual, fixed, why)
 		actual = fixed
 	}
 	return actual
@@ -406,7 +414,9 @@ func (i *Interceptor) pickLxCandidate(src, id string, info map[string]any, tier 
 		return nil, online.ErrNotPlayable
 	}
 	if len(cands) > 1 {
-		i.logf("[INTERCEPT] 洛雪轮询选中 %s（%s，档位 %s，共 %d 个候选）", best.cand.Script, src+"/"+id, best.actual, len(cands))
+		name, _ := info["name"].(string)
+		singer, _ := info["singer"].(string)
+		i.logf("[INTERCEPT] 洛雪轮询选中 %s（%s · 档位 %s，共 %d 个候选）", best.cand.Script, trackLabel(name, singer), best.actual, len(cands))
 	}
 	return &online.Resolved{
 		URL:    best.cand.URL,

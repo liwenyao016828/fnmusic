@@ -151,7 +151,7 @@ type AppConfig struct {
 	//
 	// 冷却的是**单个音源**（wy / tx / kg / kw / mg / lx:xx），不是整条渠道：
 	// 咪咕被限流不该连累其它源（fnmusic-ext 踩过全局熔断 600s 的坑）。
-	SourceCooldownSeconds int           `json:"source_cooldown_seconds,omitempty"`
+	SourceCooldownSeconds int            `json:"source_cooldown_seconds,omitempty"`
 	CustomSources         []CustomSource `json:"custom_sources"`
 	// APISources 按服务地址接入的音源，见 APISource
 	APISources []APISource `json:"api_sources,omitempty"`
@@ -383,6 +383,47 @@ type AppConfig struct {
 	// 只把「开不开」和「端口」交给用户。
 	LXServerEnabled *bool `json:"lx_server_enabled,omitempty"`
 	LXServerPort    int   `json:"lx_server_port,omitempty"` // 0 = 用缺省 8920
+
+	// ── 洛雪音源脚本自动挑选（2026-12-01 用户：「我有很多音源，这 5 个是固定的吗？
+	// 优化为成功率最高的 5-8 个」）────────────────────────────────
+	//
+	// LxScriptsAuto 打开后，取链时不再把用户勾选的**全部**脚本挨个问一遍，
+	// 而是按「问了几轮、交回几次」的平滑成功率取前 LxScriptsLimit 个
+	// （记账见 pkg/intercept/lxscriptstats.go）。
+	//
+	// **nil = 开**：用户要的就是这个行为，而且勾了十几个音源时全部问一遍
+	// 本来就慢（每个脚本一轮往返）。关掉 = 回到「照问全部」。
+	LxScriptsAuto *bool `json:"lx_scripts_auto,omitempty"`
+	// LxScriptsLimit 是自动模式下最多问几个，缺省 8（用户点名 5–8 这个区间）。
+	// 读它请走 LxScriptsLimitN()，别自己判 0。
+	LxScriptsLimit int `json:"lx_scripts_limit,omitempty"`
+
+	// ── 每日测速统计与自动重排（2026-12-02 用户：「每天每小时测试一次，然后记录每天
+	// 成功率最高的 5 个，增加梯度位置排序，每日自动启动前 5 个音源，每日排序」）──
+	//
+	// SourceDailyTop 打开后，服务端在每天 SourceDailyTopAt 点把启用池重写成
+	// 「最近 SourceDailyTopDays 天成功率最高的 SourceDailyTopN 个」，池的顺序
+	// 就是取链优先级。账面来自浏览器上报的测速结果（见 pkg/sources/probestat.go）。
+	//
+	// **nil = 开**：用户要的就是这个行为。关掉 = 只统计不重排
+	// （音源页的成绩单与建议名单照样在）。
+	SourceDailyTop *bool `json:"source_daily_top,omitempty"`
+	// SourceDailyTopN 每日重排启用几个，缺省 5（读它走 DailyTopLimit()）。
+	SourceDailyTopN int `json:"source_daily_top_n,omitempty"`
+	// SourceDailyTopAt 每天几点重排（本地时区整点，0–23），缺省 4（读它走 DailyTopHour()）。
+	//
+	// 用指针是因为 0 点（零点整）是合法取值 —— 用 0 当「没设置」的话，用户想选零点就没法表达。
+	SourceDailyTopAt *int `json:"source_daily_top_at,omitempty"`
+	// SourceDailyTopDays 用最近几天算成功率，缺省 1（只看当天；读它走 DailyTopDays()）。
+	SourceDailyTopDays int `json:"source_daily_top_days,omitempty"`
+	// SourceAutoProbe 报告「服务端自己定时测速」开没开（**nil = 开**）。
+	//
+	// 2026-12-06 用户：「前面说的自动测试，后段不能测试吗？页面不可能一直挂着啊」
+	// —— v2.41.0 的巡检定时器活在音源页里，关掉标签页就停，成绩单于是停摆。
+	// 洛雪宿主本来就跑在服务端，所以探测这件事可以完全不靠浏览器。
+	SourceAutoProbe *bool `json:"source_auto_probe,omitempty"`
+	// SourceAutoProbeEvery 服务端自动测速的间隔（小时），缺省 6（读它走 AutoProbeEvery()）。
+	SourceAutoProbeEvery int `json:"source_auto_probe_every,omitempty"`
 	// FnosToken 手工指定的飞牛音乐令牌（故障排查用）。
 	// 非空时优先于环境变量与数据库自动读取；留空表示走自动读取。
 	FnosToken string `json:"fnos_token,omitempty"`
@@ -794,6 +835,101 @@ func NormalizeMusicDLSources(list []string) []string {
 // FavAutoDownloadOn 报告「收藏自动下载并绑定本地」开没开（nil = 关）。
 func (a AppConfig) FavAutoDownloadOn() bool {
 	return a.FavAutoDownload != nil && *a.FavAutoDownload
+}
+
+// LxScriptsAutoOn 报告「洛雪音源按成功率自动挑前 N 个」开没开。
+//
+// **nil = 开**（与其它开关反着）：用户 2026-12-01 明确要的就是这个行为，
+// 而勾了十几个音源时全部问一遍本来就慢。想回到「照问全部」要显式关掉。
+func (a AppConfig) LxScriptsAutoOn() bool {
+	return a.LxScriptsAuto == nil || *a.LxScriptsAuto
+}
+
+// LxScriptsLimitN 取自动模式下最多问几个：缺省 8，夹在 1..16。
+//
+// 上限 16 是防呆：真有人填 200，一轮轮询就会等 200 次往返，
+// 比「不自动挑」还慢。
+func (a AppConfig) LxScriptsLimitN() int {
+	n := a.LxScriptsLimit
+	if n <= 0 {
+		return 8
+	}
+	if n > 16 {
+		return 16
+	}
+	return n
+}
+
+// DailyTopOn 报告「每天按成功率自动重排启用池」开没开。
+//
+// **nil = 开**，与 LxScriptsAutoOn 同一个理由：用户要的就是这个行为，
+// 关掉只是「别动我的启用池」，统计与建议名单不受影响。
+func (a AppConfig) DailyTopOn() bool {
+	return a.SourceDailyTop == nil || *a.SourceDailyTop
+}
+
+// DailyTopLimit 每日重排启用几个：缺省 5，夹在 1..20。
+func (a AppConfig) DailyTopLimit() int {
+	n := a.SourceDailyTopN
+	if n <= 0 {
+		return 5
+	}
+	if n > 20 {
+		return 20
+	}
+	return n
+}
+
+// DailyTopHour 每天几点重排（本地整点）：缺省 4，越界一律回 4。
+// nil 与越界都回缺省 —— 指针存在的唯一理由就是让「零点整」能被表达。
+func (a AppConfig) DailyTopHour() int {
+	if a.SourceDailyTopAt == nil {
+		return 4
+	}
+	h := *a.SourceDailyTopAt
+	if h < 0 || h > 23 {
+		return 4
+	}
+	return h
+}
+
+// DailyTopDays 用最近几天算成功率：缺省 1，夹在 1..14（账本只留 14 天）。
+func (a AppConfig) DailyTopDays() int {
+	n := a.SourceDailyTopDays
+	if n <= 0 {
+		return 1
+	}
+	if n > 14 {
+		return 14
+	}
+	return n
+}
+
+// AutoProbeOn 报告「服务端自己定时测速」开没开。
+//
+// **nil = 开**，与 DailyTopOn 同一个理由：成绩单要靠它才有新数字，
+// 关掉只是「别替我发请求」（比如按流量/用量计费的聚合源）。
+func (a AppConfig) AutoProbeOn() bool {
+	return a.SourceAutoProbe == nil || *a.SourceAutoProbe
+}
+
+// AutoProbeEvery 服务端自动测速的间隔：缺省 6 小时，夹在 1..24。
+//
+// 为什么不是 1 小时（前端巡检就是这个频率）：一次探测 = 一次真实取链，
+// 服务端 7×24 跑，24 轮/天会把聚合源的用量吃掉；6 小时一天 4 轮，
+// 足够让「今天成功率」有样本，也不至于让用户心疼。
+func (a AppConfig) AutoProbeEvery() int {
+	n := a.SourceAutoProbeEvery
+	if n <= 0 {
+		return 6
+	}
+	if n < 1 {
+		return 1
+	}
+	if n > 24 {
+		return 24
+	}
+	return n
 }
 
 // TeeOn 报告「边听边下」开没开（nil = 关）。

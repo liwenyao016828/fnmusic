@@ -83,6 +83,10 @@ var internalEndpoints = map[string]bool{
 	"POST /api/sources/cleanup":         true,
 	"POST /api/sources/custom":          true, // 直接提交脚本正文，与 import_url 同族
 	"DELETE /api/sources/custom/delete": true,
+	// 启用池整批替换 / 测速上报：都是界面自己的维护动作（AI 想改池子应该逐个
+	// /api/sources/active 说清楚为什么）。成绩单（GET stats）留给 AI。
+	"POST /api/sources/pool":         true,
+	"POST /api/sources/probe/report": true,
 
 	// 下载队列的副本由网页端整体写回，外部写会打乱界面
 	"PUT /api/download/queue": true,
@@ -546,6 +550,15 @@ func APICatalog(baseURL string) []Endpoint {
 			Requires: "none",
 		},
 		{
+			Method: http.MethodGet, Path: "/api/lx/scripts", Summary: "洛雪音源脚本的成功率（每个脚本被问了几轮、交回几次）", Category: catSources,
+			Example: "curl " + baseURL + "/api/lx/scripts",
+			Notes: "只读。取链时按「平滑成功率」自动挑前 N 个脚本（缺省 8，" +
+				"配置键 lx_scripts_auto / lx_scripts_limit），不再把勾选的全部挨个问。" +
+				"rate 是平滑后的百分比（从没问过显示 50）；items 按成功率降序。" +
+				"记账只在内存里，重启后重新累积。",
+			Requires: "none",
+		},
+		{
 			Method: http.MethodGet, Path: "/api/sources", Summary: "列出已导入音源与当前激活音源", Category: catSources,
 			Example:  "curl " + baseURL + "/api/sources",
 			Requires: "none",
@@ -565,6 +578,34 @@ func APICatalog(baseURL string) []Endpoint {
 			Notes: "启用池可以同时有多个音源：取链按池内顺序试，第一个失败自动换下一个。池为空是合法状态（用户有权一个都不启用）。" +
 				"响应里的 active_source_id 恒等于池首（给只认单值的旧调用方），完整池见 active_source_ids。",
 			Example: "curl -X POST " + baseURL + "/api/sources/active -H 'Content-Type: application/json' -d '{\"id\":\"custom_1700000000\",\"active\":true}'",
+		},
+		{
+			Method: http.MethodPost, Path: "/api/sources/pool", Summary: "整批写启用池（顺序即取链优先级）", Category: catSources,
+			Params: []Param{
+				{Name: "ids", In: "body", Required: true, Desc: "音源 ID 数组，按优先级从高到低排列；空数组 = 一个都不启用"},
+			},
+			Example: "curl -X POST " + baseURL + "/api/sources/pool -H 'Content-Type: application/json' -d '{\"ids\":[\"custom_a\",\"custom_b\"]}'",
+			Notes: "与 /api/sources/active 的区别是**一次给全**：那条只能追加到池尾或摘掉一个，" +
+				"要做「按成功率重排」必须整批写。未知 ID 会被丢弃（响应 data.dropped 是丢弃数）。",
+		},
+		{
+			Method: http.MethodGet, Path: "/api/sources/probe/stats", Summary: "音源测速成绩单（按天记账）", Category: catSources,
+			Params: []Param{
+				{Name: "days", In: "query", Desc: "统计窗口，缺省 1（只看今天），最多 14 天"},
+				{Name: "top", In: "query", Desc: "推荐名单取几个，缺省 5"},
+			},
+			Example: "curl '" + baseURL + "/api/sources/probe/stats?days=7'",
+			Notes: "rate 是**平滑后**的成功率（(ok+1)/(ok+fail+2)，0–100），只含有样本的音源：" +
+				"测一次成功不会立刻顶到 100%，一次失败也不会直接归零。data.recommend 是最近窗口的前若干名，" +
+				"每日重排就是把启用池写成这一串（见配置 source_daily_top / source_daily_top_n / source_daily_top_at）。",
+		},
+		{
+			Method: http.MethodPost, Path: "/api/sources/probe/report", Summary: "上报测速结果（网页端调用）", Category: catSources,
+			Params: []Param{
+				{Name: "items", In: "body", Desc: "[{id, ok, fail}]，ok/fail 是次数不是布尔"},
+			},
+			Example: "curl -X POST " + baseURL + "/api/sources/probe/report -H 'Content-Type: application/json' -d '{\"items\":[{\"id\":\"custom_a\",\"ok\":1,\"fail\":0}]}'",
+			Notes:   "由音源页在每次真实取链测速后上报；账本落 &lt;数据目录&gt;/probe_stats.json，只留最近 14 天。",
 		},
 		{
 			Method: http.MethodPost, Path: "/api/sources/import_url", Summary: "通过 URL 导入第三方音源脚本", Category: catSources,
@@ -943,6 +984,12 @@ func APICatalog(baseURL string) []Endpoint {
 			Params:  []Param{{Name: "id", In: "path", Required: true, Desc: "监控 ID"}},
 			Example: "curl -X POST " + baseURL + "/api/monitors/mon_123/run",
 			Notes:   "异步执行，立即返回；用 GET /api/monitor/runs 查看结果。",
+		},
+		{
+			Method: http.MethodPost, Path: "/api/monitors/{id}/stop", Summary: "停止当前监控轮次（不关闭订阅）", Category: catMonitor,
+			Params:  []Param{{Name: "id", In: "path", Required: true, Desc: "监控 ID"}},
+			Example: "curl -X POST " + baseURL + "/api/monitors/mon_123/stop",
+			Notes:   "只阻止尚未处理的曲目；已经提交给下载队列的任务可能仍会完成。订阅 Enabled 状态不变。",
 		},
 		{
 			Method: http.MethodPost, Path: "/api/monitor/preview", Summary: "干跑：只做发现与过滤，不下载不写库", Category: catMonitor,

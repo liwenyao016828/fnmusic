@@ -96,6 +96,19 @@ type Item struct {
 	// 统一决定；单项意愿就是 Quality 本身。
 	Quality string `json:"quality,omitempty"`
 
+	// PinScript 是「这条只走哪个洛雪脚本」，值是宿主的脚本**文件名**
+	//（如 `全豆要.js`，同名源的落盘名见 lxnode.AssignScriptFiles）。
+	//
+	// 为什么需要它（2026-12-03 用户：「下载失败的歌曲，可以增加一个已选音源
+	// 更换下拉框吗」）：一首歌下不下来，很多时候不是「所有源都不行」，而是
+	// 「这一轮问到的源恰好都不行」。用户知道某个音源对这类歌特别靠得住，
+	// 却没法指定 —— 后台队列只会按渠道顺序从头问一遍。带上这个字段后，
+	// planAttempts 会**只走洛雪、只问这一个脚本**，取不到就明确报错，
+	// 不偷偷回退别的渠道（用户点的是「用这个源下」，不是「这个源优先」）。
+	//
+	// 空 = 老行为（按渠道顺序问全部）。它只影响取音渠道，不改变曲目身份。
+	PinScript string `json:"pin_script,omitempty"`
+
 	Status string `json:"status"`
 	Error  string `json:"error,omitempty"`
 
@@ -749,6 +762,9 @@ func (q *Queue) Submit(items []Item, force, migrate bool) (added []Submitted, sk
 				old.Name, old.Singer, old.Album = it.Name, it.Singer, it.Album
 				old.Duration, old.Cover = it.Duration, it.Cover
 				old.Platform, old.PlatformID, old.Quality = it.Platform, it.PlatformID, it.Quality
+				// 指定音源也属于「最新的意图」：用户这次选了别的源重试，
+				// 不清掉上一次的选择就会「点了没反应」（还是在问旧脚本）。
+				old.PinScript = it.PinScript
 				old.AddedAt = now
 				byTrack[trackKey(*old)] = old.ID
 				added = append(added, Submitted{ClientID: it.ClientID, ID: old.ID})

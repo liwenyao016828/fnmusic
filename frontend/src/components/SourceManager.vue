@@ -29,6 +29,20 @@
           <Gauge :class="['w-3.5 h-3.5 text-emerald-600', isPinging ? 'animate-spin' : '']" />
           {{ isPinging ? `检测中 ${probeDone}/${sources.length}` : '全部检测' }}
         </button>
+        <!-- 后台巡检开关（2026-12-02 用户要求）：巡检每轮都是**真实取链**，
+             脚本背后按次数计费的接口会因此被消耗。关掉后页面不再自动发起任何请求，
+             手动「测速」「全部检测」照常可用。 -->
+        <button
+          role="switch"
+          :aria-checked="probeSweepEnabled ? 'true' : 'false'"
+          @click="toggleProbeSweep"
+          :title="probeSweepEnabled
+            ? '后台巡检：每小时一轮，每轮最多 6 个源（会真实取链，消耗音源的调用次数）。点一下暂停'
+            : '后台巡检已暂停：页面不再自动取链。点一下恢复（每小时一轮）'"
+          class="px-3 py-1.5 rounded-lg bg-[var(--ys-surface-control)] hover:bg-[var(--ys-surface-hover)] text-xs text-gray-600 flex items-center gap-1.5 transition-all">
+          <Timer :class="['w-3.5 h-3.5', probeSweepEnabled ? 'text-emerald-600' : 'text-gray-400']" />
+          巡检{{ probeSweepEnabled ? '开' : '关' }}
+        </button>
         <button v-if="sourceHealth.cooldownCount.value > 0" @click="resetAllHealth"
           class="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-xs text-rose-600 flex items-center gap-1.5 transition-all"
           title="清除所有音源的熔断冷却状态">
@@ -312,6 +326,93 @@
             </div>
           </div>
         </div>
+      </SectionCard>
+
+      <!-- ══ 每日成绩单（2026-12-02 用户：记录每天成功率最高的 5 个，梯度位置排序，
+                每日自动启动前 5 个音源）══
+           成绩来自「每次真实取链探测」，存在服务端账本里：浏览器关着的时候，
+           每天到点也照样能按成绩重排启用池。 -->
+      <SectionCard :icon="Gauge" title="每日成绩单" sub="按实测成功率给音源排队，每天自动套用前几名" compact>
+        <div class="mb-2 flex flex-wrap items-center gap-1.5">
+          <button
+            @click="applyDailyTop"
+            :disabled="dailyApplying || !dailyStats.recommend.length"
+            title="把启用池整批换成今日成功率最高的几个（顺序即取链优先级）"
+            class="ys-press flex items-center gap-1.5 rounded-[8px] px-2.5 py-1.5 text-[12px] font-medium transition-colors disabled:opacity-50"
+            :class="dailyStats.recommend.length
+              ? 'bg-[var(--ys-text)] text-white'
+              : 'border border-[var(--ys-border)] bg-white text-[var(--ys-text-muted)]'"
+          >
+            <Loader2 v-if="dailyApplying" class="h-3.5 w-3.5 animate-spin" />
+            <Gauge v-else class="h-3.5 w-3.5" />
+            <span>套用今日前 {{ dailyTopN }} 个</span>
+          </button>
+          <button
+            @click="toggleDailyTop"
+            role="switch"
+            :aria-checked="dailyTopOn"
+            :title="`每天 ${dailyTopHour} 点按当天成绩自动重排启用池；关掉只是不动启用池，成绩单照常记录`"
+            class="ys-press flex items-center gap-1.5 rounded-[8px] px-2.5 py-1.5 text-[12px] font-medium transition-colors"
+            :class="dailyTopOn
+              ? 'bg-[var(--ys-text)] text-white'
+              : 'border border-[var(--ys-border)] bg-white text-[var(--ys-text-muted)] hover:bg-black/[0.04] hover:text-[var(--ys-text)]'"
+          >
+            <Timer class="h-3.5 w-3.5" />
+            <span>每天 {{ dailyTopHour }} 点自动重排：{{ dailyTopOn ? '开' : '关' }}</span>
+          </button>
+          <button
+            @click="toggleAutoProbe"
+            role="switch"
+            :aria-checked="autoProbeOn"
+            :title="`服务端自己定时测速：洛雪宿主跑在服务端，不用一直开着页面。关掉只是不让服务端发请求（页面巡检照旧）`"
+            class="ys-press flex items-center gap-1.5 rounded-[8px] px-2.5 py-1.5 text-[12px] font-medium transition-colors"
+            :class="autoProbeOn
+              ? 'bg-[var(--ys-text)] text-white'
+              : 'border border-[var(--ys-border)] bg-white text-[var(--ys-text-muted)] hover:bg-black/[0.04] hover:text-[var(--ys-text)]'"
+          >
+            <Server class="h-3.5 w-3.5" />
+            <span>服务端每 {{ autoProbeEvery }} 小时自动测速：{{ autoProbeOn ? '开' : '关' }}</span>
+          </button>
+          <button
+            @click="loadDailyStats"
+            title="重新读成绩单"
+            class="ys-press flex items-center gap-1.5 rounded-[8px] border border-[var(--ys-border)] bg-white px-2.5 py-1.5 text-[12px] text-[var(--ys-text-muted)] transition-colors hover:text-[var(--ys-text)]"
+          >
+            <RotateCw class="h-3.5 w-3.5" />
+            <span>刷新</span>
+          </button>
+        </div>
+
+        <p v-if="!dailyStats.items.length" class="text-[11px] leading-relaxed text-gray-500">
+          今天还没有测速记录。巡检每轮最多测 {{ SWEEP_BUDGET }} 个源（每小时一轮）；服务端也会自己定时测一轮（见下方开关），测过之后这里就会出现排名。
+        </p>
+        <div v-else class="space-y-1">
+          <div
+            v-for="row in dailyStats.items.slice(0, 8)"
+            :key="row.id"
+            class="flex items-center gap-2 text-[11px]"
+          >
+            <span class="w-4 shrink-0 text-right font-mono text-gray-400">{{ row.rank }}</span>
+            <span class="min-w-0 flex-1 truncate" :class="isActive(row.id) ? 'text-[var(--ys-text)]' : 'text-gray-500'" :title="row.name || row.id">
+              {{ row.name || row.id }}
+            </span>
+            <span class="shrink-0 font-mono" :class="row.rate >= 60 ? 'text-emerald-600' : 'text-rose-500'">{{ row.rate }}%</span>
+            <span class="w-12 shrink-0 text-right font-mono text-[10px] text-gray-400">{{ row.ok }}/{{ row.ok + row.fail }}</span>
+            <span v-if="isActive(row.id)" class="shrink-0 rounded bg-[var(--ys-surface-sunken)] px-1 text-[10px] text-gray-500">启用中</span>
+            <span v-else class="w-10 shrink-0"></span>
+          </div>
+        </div>
+        <p class="mt-2 text-[10px] leading-relaxed text-gray-500">
+          成功率是平滑值（只测一次成功不算 100%，一次失败也不会直接归零），按今天这个窗口统计；
+          最右是「成功/总次数」。{{ dailyTopOn
+            ? `每天 ${dailyTopHour} 点会把启用池换成前 ${dailyTopN} 个（当天没有成绩时保持不动）。`
+            : '自动重排已关闭，成绩单照常记录。' }}
+        </p>
+        <p class="mt-1 text-[10px] leading-relaxed text-gray-500">
+          {{ autoProbeOn
+            ? `服务端每 ${autoProbeEvery} 小时自己测一轮（不用开着页面）`
+            : '服务端自动测速已关闭，只有开着这个页面时才会测' }}{{ autoProbeStatusText }}
+        </p>
       </SectionCard>
 
       <!-- 空状态提示 (纯播放器，0 内置音源) -->
@@ -825,7 +926,7 @@ onUnmounted(sourceCooling.stop)
 import {
   Plus, Trash2, X, PlayCircle, ChevronDown, Folder, FileCode,
   Gauge, ShieldOff, Loader2, Layers, Server, RotateCw,
-  Headphones, Music2, ArrowLeft, Settings2, Puzzle, Power
+  Headphones, Music2, ArrowLeft, Settings2, Puzzle, Power, Timer
 } from 'lucide-vue-next'
 import { loadPref, savePref } from '../services/prefs'
 import { volumeOf } from '../services/nasView'
@@ -838,7 +939,7 @@ import {
   mergePicked,
 } from '../services/sourceImport'
 import { isNotReadyError, explainSourceError } from '../engine/source-error'
-import { DEAD_STREAK, SWEEP_BUDGET, chooseProbePlatform, isDeadByHistory as isDeadByHistoryOf, probeSuccessSummary, sweepPlan } from '../services/probePlan'
+import { DEAD_STREAK, PROBE_SWEEP_INTERVAL_MS, SWEEP_BUDGET, chooseProbePlatform, isDeadByHistory as isDeadByHistoryOf, probeSuccessSummary, sweepPlan } from '../services/probePlan'
 import { platformName } from '../services/libraryFields'
 import PageShell from './PageShell.vue'
 import SectionCard from './SectionCard.vue'
@@ -872,6 +973,13 @@ function emitPool() {
   emit('pool-changed', { ids: [...activeSourceIds.value], metas })
 }
 
+// ── 后台巡检开关 ──
+//
+// 存「服务端文件优先、localStorage 兜底」的偏好里（prefs.js），多端共享；
+// 缺省是**开**（老行为），关掉后页面不再自动发任何取链请求。
+const PROBE_SWEEP_KEY = 'source_probe_sweep_enabled'
+const probeSweepEnabled = ref(loadPref(PROBE_SWEEP_KEY, '1') !== '0')
+
 // ── 测速记录：每个音源保留最近 10 次（小长条记录点用） ──
 const PROBE_HISTORY_MAX = 10
 const PROBE_HISTORY_KEY = 'source_probe_history'
@@ -886,6 +994,153 @@ function recordProbe(id, ok, latencyMs, platform = '') {
   const list = [...(probeHistory.value[id] || []), rec].slice(-PROBE_HISTORY_MAX)
   probeHistory.value = { ...probeHistory.value, [id]: list }
   savePref(PROBE_HISTORY_KEY, JSON.stringify(probeHistory.value))
+  reportProbeToServer(id, !!ok)
+}
+
+// ── 每日成绩单（2026-12-02 用户：每天每小时测试一次，记录每天成功率最高的 5 个，
+// 增加梯度位置排序，每日自动启动前 5 个音源，每日排序）──────────────────────
+//
+// 分工：**探测在浏览器**（洛雪脚本只能在这里跑），**记账在服务端**（每天要能在
+// 没人开浏览器的时候重排）。所以每次探完往 /api/sources/probe/report 报一条。
+// 本地那 10 个记录点继续管「小长条」，服务端账本管「今天谁第一」。
+
+/** 待上报的成绩（同源合并成一条，300ms 内的一串探测只发一个请求） */
+const pendingProbeReports = new Map()
+let probeReportTimer = 0
+
+function flushProbeReports() {
+  probeReportTimer = 0
+  if (!pendingProbeReports.size) return
+  const items = [...pendingProbeReports.entries()].map(([id, v]) => ({ id, ok: v.ok, fail: v.fail }))
+  pendingProbeReports.clear()
+  SourcesAPI.reportProbe(items)
+    .then(() => loadDailyStats())
+    .catch(() => {}) // 记账失败不影响界面：下次探测还会再报
+}
+
+function reportProbeToServer(id, ok) {
+  const cur = pendingProbeReports.get(id) || { ok: 0, fail: 0 }
+  if (ok) cur.ok += 1
+  else cur.fail += 1
+  pendingProbeReports.set(id, cur)
+  if (!probeReportTimer) probeReportTimer = setTimeout(flushProbeReports, 300)
+}
+
+const dailyStats = ref({ days: 1, items: [], recommend: [], active: [] })
+const dailyTopOn = ref(true)
+const dailyTopN = ref(5)
+const dailyTopHour = ref(4)
+const dailyApplying = ref(false)
+// 服务端自动测速（2026-12-06 用户：「页面不可能一直挂着啊」）——成绩单不再只靠页面巡检。
+const autoProbeOn = ref(true)
+const autoProbeEvery = ref(6)
+const autoProbeStatus = ref({})
+
+/** 「服务端最近一轮」的一句话：跑过就报时间与成败，没跑过就说明还要等开机 grace */
+const autoProbeStatusText = computed(() => {
+  const st = autoProbeStatus.value || {}
+  if (st.running) return '（正在测…）'
+  if (!st.last_run_at) {
+    return st.last_error ? `（上一轮跳过：${st.last_error}）` : '（还没跑过第一轮，开机约两分钟后开始）'
+  }
+  return `（最近一次 ${st.last_run_at}：成功 ${st.last_ok || 0}、失败 ${st.last_fail || 0}）`
+})
+
+/** 读服务端成绩单（今天这个窗口 + 今日建议名单） */
+async function loadDailyStats() {
+  try {
+    const res = await SourcesAPI.probeStats(1, dailyTopN.value)
+    const data = res?.data || {}
+    dailyStats.value = {
+      days: Number(data.days) > 0 ? Number(data.days) : 1,
+      items: Array.isArray(data.items) ? data.items : [],
+      recommend: Array.isArray(data.recommend) ? data.recommend : [],
+      active: Array.isArray(data.active) ? data.active : [],
+    }
+    // 服务端自动测速的现场（老后端没有 auto 字段 → 按「开着、6 小时」显示）
+    const auto = data.auto || {}
+    autoProbeOn.value = auto.enabled !== false
+    const every = Number(auto.every_hours)
+    autoProbeEvery.value = every > 0 ? every : 6
+    autoProbeStatus.value = auto.status || {}
+  } catch (_) { /* 成绩单拿不到不该影响探测 */ }
+}
+
+/** 读三个配置项：开关、前几名、几点重排 */
+async function loadDailyConfig() {
+  try {
+    const cfg = await ConfigAPI.get()
+    dailyTopOn.value = cfg?.source_daily_top !== false
+    const n = Number(cfg?.source_daily_top_n)
+    dailyTopN.value = n > 0 ? n : 5
+    const h = cfg?.source_daily_top_at
+    dailyTopHour.value = h === null || h === undefined || Number.isNaN(Number(h)) ? 4 : Number(h)
+  } catch (_) {}
+}
+
+/** 把启用池整批换成「今日前五」（顺序即优先级） */
+async function applyDailyTop() {
+  if (dailyApplying.value) return
+  const ids = dailyStats.value.recommend
+  if (!ids.length) {
+    logWarn('每日重排', '今天还没有测速成绩，没法套用')
+    return
+  }
+  dailyApplying.value = true
+  try {
+    const res = await SourcesAPI.setPool(ids)
+    const bad = apiError(res, '套用失败')
+    if (bad) {
+      logWarn('每日重排', '套用今日前五失败', bad)
+      return
+    }
+    const pool = Array.isArray(res.data?.active_source_ids) ? res.data.active_source_ids : ids
+    activeSourceIds.value = pool
+    for (const id of pool) {
+      try { await loadScriptIntoRuntime(id) } catch (_) {}
+    }
+    emitPool()
+    logInfo('每日重排', `已按今日成绩启用 ${pool.length} 个音源`, pool.join(' > '))
+    await loadDailyStats()
+  } catch (e) {
+    logWarn('每日重排', '套用今日前五异常', describeError(e))
+  } finally {
+    dailyApplying.value = false
+  }
+}
+
+/** 开 / 关「每天自动重排」——写服务端配置，立刻生效（重排循环每分钟自查一次） */
+async function toggleDailyTop() {
+  const next = !dailyTopOn.value
+  try {
+    await ConfigAPI.save({ source_daily_top: next })
+    dailyTopOn.value = next
+    logInfo('每日重排', next ? `已开启：每天 ${dailyTopHour.value} 点按当天成绩重排前 ${dailyTopN.value} 个` : '已关闭自动重排（成绩单照常记录）')
+    await loadDailyStats()
+  } catch (e) {
+    logWarn('每日重排', '保存开关失败', describeError(e))
+  }
+}
+
+/**
+ * 开 / 关「服务端自己定时测速」——写服务端配置，下一分钟就按新值走。
+ *
+ * 为什么要有这个开关：服务端 7×24 跑，一次探测就是一次真实取链，
+ * 聚合型音源是按次数计费的。页面巡检（每小时一轮、每轮最多 6 个）照旧保留，
+ * 两者都往同一本账里记，成绩单不会互相打架。
+ */
+async function toggleAutoProbe() {
+  const next = !autoProbeOn.value
+  try {
+    await ConfigAPI.save({ source_auto_probe: next })
+    autoProbeOn.value = next
+    logInfo('自动测速', next
+      ? `已开启：服务端每 ${autoProbeEvery.value} 小时自己测一轮（不用开着页面）`
+      : '已关闭服务端自动测速（只保留页面巡检）')
+    await loadDailyStats()
+  } catch (e) {
+    logWarn('自动测速', '保存开关失败', describeError(e))
+  }
 }
 
 /**
@@ -1863,18 +2118,24 @@ async function deleteSource(id) {
 // 29 源压测一轮 60~90s、主线程阻塞 1.8s、前 30 秒卡在「检测中 0/29」。
 // 现在选源交给 services/probePlan.js（纯函数，有单测），探测走 probeOne(id, { light: true })，
 // 单轮工作量恒定，跟音源总数无关。
-const PROBE_INTERVAL_MS = 5 * 60 * 1000
+// 巡检间隔的唯一出处在 services/probePlan.js（PROBE_SWEEP_INTERVAL_MS = 1 小时）。
+//
+// 为什么从 5 分钟拉长到 1 小时（2026-12-02 用户要求）：一次巡检 = 一次**真实取链**
+// （probeSource 会真跑脚本的 musicUrl + 拉一段 Range 校验），而不少音源的脚本背后
+// 是「每日 N 次」计费的接口 —— 5 分钟一轮、每轮 6 个源，一天就是 1700 多次调用。
+// 巡检的意义只是「标出坏源」，不需要那么勤；用户想立刻知道某个源通不通，
+// 页面上本来就有单源「测速」和「全部检测」。
+const PROBE_INTERVAL_MS = PROBE_SWEEP_INTERVAL_MS
 let autoProbeTimer = 0
 let autoProbeBusy = false
 /** 上一轮巡检停下的位置：下一轮从这儿接着走（环形轮转，保证每个候选迟早被探到） */
 let sweepCursor = 0
 
-function pageHidden() {
-  return typeof document !== 'undefined' && document.visibilityState === 'hidden'
-}
-
 async function autoProbeSweep() {
-  if (autoProbeBusy || pageHidden() || !sources.value.length) return
+  if (!probeSweepEnabled.value) return
+  // 不看 visibilityState：巡检是常驻的，页面切到后台（用户去干别的）也该继续攒成绩，
+  // 否则「只在开着音源页时才有样本」—— 那正是以前成绩单空着的另一半原因。
+  if (autoProbeBusy || !sources.value.length) return
   autoProbeBusy = true
   try {
     const plan = sweepPlan({
@@ -1885,10 +2146,23 @@ async function autoProbeSweep() {
       budget: SWEEP_BUDGET,
     })
     sweepCursor = plan.nextCursor
+    let okCount = 0
+    let failCount = 0
+    const failedNames = []
     for (const id of plan.ids) {
-      if (pageHidden()) break
-      await probeOne(id, { light: true })
+      const ok = await probeOne(id, { light: true })
+      if (ok === true) okCount++
+      else if (ok === false) {
+        failCount++
+        failedNames.push(sources.value.find(s => s.id === id)?.name || id)
+      }
       await new Promise(r => setTimeout(r, 400))
+    }
+    // 每轮留一行账：不然用户只能靠「成绩单里有没有样本」猜巡检到底跑没跑
+    //（2026-12-03 用户就是因此以为「从来没巡过」）。
+    if (okCount || failCount) {
+      const tail = failedNames.length ? `，失败：${failedNames.join('、')}` : ''
+      logInfo('音源巡检', `本轮探了 ${okCount + failCount} 个（成功 ${okCount}，失败 ${failCount}）${tail}`)
     }
   } finally {
     autoProbeBusy = false
@@ -1897,7 +2171,24 @@ async function autoProbeSweep() {
 
 function startAutoProbe() {
   stopAutoProbe()
+  // 开关关着就别再挂定时器 —— 挂着也没用（autoProbeSweep 第一行就返回），
+  // 但留着会让人以为还在巡检。
+  if (!probeSweepEnabled.value) return
   autoProbeTimer = setInterval(autoProbeSweep, PROBE_INTERVAL_MS)
+}
+
+/** 开关一按立刻生效：开 → 立刻挂上定时器；关 → 立刻拆掉，不等下一轮。 */
+function toggleProbeSweep() {
+  probeSweepEnabled.value = !probeSweepEnabled.value
+  savePref(PROBE_SWEEP_KEY, probeSweepEnabled.value ? '1' : '0')
+  if (probeSweepEnabled.value) {
+    startAutoProbe()
+  } else {
+    stopAutoProbe()
+  }
+  logInfo('音源巡检', probeSweepEnabled.value
+    ? '已开启后台巡检：每小时一轮，每轮最多 6 个源'
+    : '已暂停后台巡检：页面不再自动发起取链（手动「测速」「全部检测」仍然可用）')
 }
 
 function stopAutoProbe() {
@@ -2033,18 +2324,25 @@ onMounted(() => {
   loadApiSources()
   startTick()
   startAutoProbe()
-  // 第一次进页面：还没有任何测速记录就先探一轮，不然要干等 5 分钟才有记录点
-  if (!Object.keys(probeHistory.value).length) setTimeout(autoProbeSweep, 800)
+  loadDailyConfig()
+  loadDailyStats()
+  // 第一次进页面：还没有任何测速记录就先探一轮，不然要干等一小时才有记录点
+  // （开关关着就别探 —— 用户明确说了不想自动消耗源的用量）。
+  if (probeSweepEnabled.value && !Object.keys(probeHistory.value).length) {
+    setTimeout(autoProbeSweep, 800)
+  }
 })
 
-// ⚠️ 页面是**常驻**的（SwipePager 不卸载），所以两个定时器都得在切走时停：
-//    轮询不停 = 离开音源页后还在后台每 5 分钟打一遍上游；
-//    心跳不停 = 每秒无谓地写一次响应式数据（虽然现在不再造成 DOM 变更，但没理由留着）。
+// ⚠️ 页面是**常驻**的（SwipePager 不卸载）：
+//    心跳定时器在切走时停（每秒写响应式数据没理由留着）；
+//    巡检定时器**不再随切走停**（2026-12-03 用户要求「后台常驻」）—— 以前切到
+//    别的页面就 stopAutoProbe()，而用户不会一直停在音源页，于是半天也巡不了一轮，
+//    成绩单永远是空的、排名推不动。现在只在组件卸载时停。
 // 2026-10-17：原实现挂在 onActivated/onDeactivated 上 —— SwipePager 没有 KeepAlive，
 // 那两个钩子从来不会触发（死代码）。改成 watch 导航总线的共享 currentView（本页 = sources）。
 watch(currentView, (v) => {
-  if (v === 'sources') { startAutoProbe(); startTick(); loadLxHost(); return }
-  stopAutoProbe(); stopTick()
+  if (v === 'sources') { startTick(); loadLxHost(); return }
+  stopTick()
 })
 
 /**

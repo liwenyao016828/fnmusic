@@ -344,6 +344,10 @@ export function candidateRows(list, wantSec = 0, opts = {}) {
         matchScore: keyword ? titleMatchScore(name, keyword) : 0,
         version: versionLabel(it, keyword),
         originalArtist: String(it.original_artist || '').trim(),
+        // 服务端给的核对结论（Live 替换用：核验过的原唱版 vs 按同名同版匹配的行）。
+        // 缺省 true —— 普通搜索的候选没有这个语义，不能因为少一个字段就被标成「没核验」。
+        verified: it.verified !== false,
+        note: String(it.note || ''),
         // 可用性预检的结论，search 之后由 probeCandidates 填（见下）
         probe: null,
       }

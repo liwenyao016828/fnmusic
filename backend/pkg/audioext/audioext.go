@@ -148,11 +148,24 @@ func LosslessContainer(ext string) bool {
 // 这条口径是 2026-10-21 真机踩出来的：只看容器的话，一个 128k 的 mp3 会被判成
 // 「已是各渠道最高音质」，用户真正需要升的那批反而换不了。
 func TierOfFile(path string) string {
-	ext := strings.ToLower(filepath.Ext(path))
-	if LosslessContainer(ext) {
+	return TierOfFileAs(path, filepath.Ext(path))
+}
+
+// TierOfFileAs 与 TierOfFile 相同，但容器由调用方指定。
+//
+// 断点续传的临时文件叫 `.xxx.part`，按扩展名判档只会落进「其它容器 → 320k」，
+// 于是「这次实际下到的是什么」和「盘上那份是什么」没法比 —— 恰恰是落盘前那道
+// 「绝不拿更差的文件覆盖用户已有的」判断需要它（见 downloader.downloadInner）。
+// 调用方已经从魔数嗅出真实容器（ext）时就走这里，别再让它读 .part。
+func TierOfFileAs(path, ext string) string {
+	e := strings.ToLower(strings.TrimSpace(ext))
+	if e != "" && !strings.HasPrefix(e, ".") {
+		e = "." + e
+	}
+	if LosslessContainer(e) {
 		return TierLossless
 	}
-	if ext == ".mp3" {
+	if e == ".mp3" {
 		if kbps := mp3NominalKbps(path); kbps > 0 {
 			switch {
 			case kbps >= 256:

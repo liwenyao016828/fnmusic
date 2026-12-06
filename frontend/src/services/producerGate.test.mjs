@@ -174,9 +174,9 @@ test('pushEngine 的生产者路径全部走 producerStopped / producerMustStop'
 
 test('只执行飞牛同步不会补下载，手动执行下载时也只处理当前订阅', () => {
   const run = pushEngineJs.match(/async function runRow\(row\) \{[\s\S]*?\n\}/)?.[0] || ''
-  assert.match(run, /if \(row\.download\) for \(const m of row\.monitors\) jobs\.push\(MonitorAPI\.run\(m\.id\)\)/)
+  assert.match(run, /if \(row\.download\) for \(const m of row\.monitors\) jobs\.push\(\{ kind: 'monitor', p: MonitorAPI\.run\(m\.id\) \}\)/)
   assert.match(run, /const downloading = !!row\.download/)
-  assert.match(run, /if \(downloading\) await autoFillPending\(row\.key\)/)
+  assert.match(run, /await autoFillPending\(row\.key\)/)
   assert.equal((run.match(/\bautoFillPending\(/g) || []).length, 1)
 
   const fill = pushEngineJs.match(/async function autoFillPending\([^)]*\) \{[\s\S]*?\n\}/)?.[0] || ''

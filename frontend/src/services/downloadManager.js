@@ -242,6 +242,8 @@ function mapBackendItem(item) {
     error: item.error || '',
     errorCode: item.error ? 'BACKEND' : '',
     quality: item.quality || 'highest',
+    // 指定音源脚本（后端 pin_script）；空 = 按渠道顺序问全部。
+    pinScript: item.pinScript || '',
     attempts: item.tries || 0,
     platform: item.platform || '',
     resolvedQuality: item.actualQuality || '',
@@ -560,27 +562,58 @@ function skipReasonText(reason) {
  * 加一首到后台队列。同步返回占位任务（旧调用方要用它观察完成/打 autoRowKey），
  * 提交在后台异步完成；失败会把占位标成 failed 并保留，绝不静默丢。
  *
+ * 只返回任务、不告诉你后台到底收没收 —— 需要「已加入队列」这种结论时用
+ * addSongWithReceipt（2026-12-03：界面此前不等回执就报成功，后台回 no_channel
+ * 时用户看到的是「已加入」+ 任务列表里一条失败）。
  */
 function addSong(song, activeSourceId, autoOpen = true, quality = '') {
+  return addSongWithReceipt(song, activeSourceId, autoOpen, quality).task
+}
+
+/**
+ * 加一首并拿到后台回执：`{ task, done }`。
+ *
+ * done 一定 resolve（不会 reject），形状是 submitProvisional 的汇总
+ * `{ added, duplicate, skipped, error? }`；调用方据此决定提示「已加入 / 已在队列 /
+ * 未接收（原因）」，而不是在提交之前先报成功。
+ */
+function addSongWithReceipt(song, activeSourceId, autoOpen = true, quality = '') {
   const name = song?.name || song?.song_name
-  if (!name) return null
-  if (isSongDownloading(song)) return null
+  if (!name) {
+    return { task: null, done: Promise.resolve({ added: 0, duplicate: 0, skipped: 0, error: '这首歌缺少歌名' }) }
+  }
+  if (isSongDownloading(song)) {
+    return { task: null, done: Promise.resolve({ added: 0, duplicate: 1, skipped: 0 }) }
+  }
   const task = makeProvisional(song, activeSourceId, quality)
   // 操作日志：正常「加入下载队列」也留痕（2026-10-26 用户口径）；批量入口在 addBatch 记一条汇总。
   logInfo('下载', `加入队列：《${name}》`)
   provisional.value = [...provisional.value, task]
+  let done
   if (!canEnqueue.value) {
-    markProvisionalFailed(task, enqueueBlockReason.value)
+    const reason = enqueueBlockReason.value
+    markProvisionalFailed(task, reason)
     syncTasks()
+    done = Promise.resolve({ added: 0, duplicate: 0, skipped: 1, error: reason })
   } else {
     syncTasks()
-    submitProvisional([task]).catch(() => {})
+    done = submitProvisional([task]).catch(e => ({
+      added: 0,
+      duplicate: 0,
+      skipped: 1,
+      error: e?.userMessage || e?.message || '提交到后台失败',
+    }))
   }
   if (autoOpen) isOpen.value = true
-  return task
+  return { task, done }
 }
 
 function addBatch(songs, activeSourceId, autoOpen = false, pickSourceFor = null) {
+  return addBatchWithReceipt(songs, activeSourceId, autoOpen, pickSourceFor).tasks
+}
+
+/** 批量版：`{ tasks, done }`，done 汇总所有分块的回执（同样不会 reject）。 */
+function addBatchWithReceipt(songs, activeSourceId, autoOpen = false, pickSourceFor = null) {
   const list = (Array.isArray(songs) ? songs : []).filter(s => s && (s.name || s.song_name))
   const created = []
   for (const song of list) {
@@ -588,25 +621,43 @@ function addBatch(songs, activeSourceId, autoOpen = false, pickSourceFor = null)
     const sid = (typeof pickSourceFor === 'function' ? pickSourceFor(song) : '') || activeSourceId || ''
     created.push(makeProvisional(song, sid, ''))
   }
-  if (!created.length) return []
+  if (!created.length) {
+    return { tasks: [], done: Promise.resolve({ added: 0, duplicate: 0, skipped: 0 }) }
+  }
   // 操作日志：批量只记一条汇总（N 首挤 N 条会刷穿 200 条环形缓冲）；单首入口在 addSong。
   logInfo('下载', `批量加入队列：${created.length} 首（首曲《${created[0].name || '?'}》）`)
   provisional.value = [...provisional.value, ...created]
+  let done
   if (!canEnqueue.value) {
-    for (const t of created) markProvisionalFailed(t, enqueueBlockReason.value)
+    const reason = enqueueBlockReason.value
+    for (const t of created) markProvisionalFailed(t, reason)
     syncTasks()
     if (autoOpen) isOpen.value = true
-    return created
+    done = Promise.resolve({ added: 0, duplicate: 0, skipped: created.length, error: reason })
+  } else {
+    syncTasks()
+    if (autoOpen) isOpen.value = true
+    // 分块提交，避免一次 POST 太大；每块独立成败，失败块保留原占位。
+    done = (async () => {
+      const total = { added: 0, duplicate: 0, skipped: 0 }
+      let lastError = ''
+      for (let i = 0; i < created.length; i += MIGRATION_BATCH_SIZE) {
+        const chunk = created.slice(i, i + MIGRATION_BATCH_SIZE)
+        try {
+          const r = await submitProvisional(chunk)
+          total.added += r.added || 0
+          total.duplicate += r.duplicate || 0
+          total.skipped += r.skipped || 0
+        } catch (e) {
+          total.skipped += chunk.length
+          lastError = e?.userMessage || e?.message || lastError || '提交到后台失败'
+        }
+      }
+      if (lastError) total.error = lastError
+      return total
+    })()
   }
-  syncTasks()
-  if (autoOpen) isOpen.value = true
-  // 分块提交，避免一次 POST 太大；每块独立成败，失败块保留原占位。
-  ;(async () => {
-    for (let i = 0; i < created.length; i += MIGRATION_BATCH_SIZE) {
-      await submitProvisional(created.slice(i, i + MIGRATION_BATCH_SIZE)).catch(() => {})
-    }
-  })()
-  return created
+  return { tasks: created, done }
 }
 
 // ── 控制：全部走后端 actions ──
@@ -815,7 +866,7 @@ async function resumeTasksByIds(ids) {
   return list.length ? runAction('resume', list.map(t => t.id)) : 0
 }
 
-async function resubmitTasks(list, quality = '') {
+async function resubmitTasks(list, quality = '', pinScript = '') {
   const items = list.map(t => ({
     client_id: t.clientId || t.id,
     name: t.song?.name || '',
@@ -826,6 +877,10 @@ async function resubmitTasks(list, quality = '') {
     platform: t.platform || t.song?.source || '',
     platform_id: platformSongId(t.song, t.platform || t.song?.source),
     quality: quality || t.quality || effectiveDefaultQuality(),
+    // 只走哪个洛雪脚本（文件名）。空就是老行为：按渠道顺序问全部。
+    // 显式传空串也要写进 item —— 后端把它当「最新的意图」，不写就会被
+    // 上一次的选择粘住（点了改回「自动」却还在问同一个脚本）。
+    pin_script: pinScript || '',
   }))
   // 后端单批上限 500 条（超过直接 400）。一批失败不能让整次操作白干，
   // 所以按批提交、累积回执；某批失败时把后面的也标成未确认，交给调用方
@@ -860,12 +915,30 @@ async function setTaskQuality(id, quality) {
     lastActionError.value = '任务正在后台队列里，先停止再改音质'
     return null
   }
-  return resubmitTasks([t], quality)
+  return resubmitTasks([t], quality, t.pinScript || '')
+}
+
+/**
+ * 指定「只用这个洛雪脚本」重试（用户 2026-12-03：下载失败的歌，能不能给个已选音源
+ * 的下拉框换一个源）。传空串 = 回到「按渠道顺序问全部」。
+ *
+ * 为什么在跑的任务直接拒：后端对活跃任务是幂等回执（不会再排队），
+ * 悄悄改字段等于「点了没反应」，不如说清楚要先停止。
+ */
+async function setTaskScript(id, pinScript) {
+  const t = taskById(id)
+  if (!t) return null
+  if (['pending', 'downloading', 'paused'].includes(t.status)) {
+    lastActionError.value = '任务正在后台队列里，先停止再换音源'
+    return null
+  }
+  return resubmitTasks([t], t.quality || '', pinScript || '')
 }
 
 function switchSource() {
-  // 单一后台队列由服务端按渠道顺序取源，前端不再逐任务切源。
-  lastActionError.value = '后台下载由服务端自动选择可用渠道，无需手动换源'
+  // 单一后台队列由服务端按渠道顺序取源；要指定某个音源就用失败行上的
+  // 「音源」下拉（setTaskScript），不再有全局切换。
+  lastActionError.value = '在失败任务的「音源」下拉里指定走哪个音源重试'
   return null
 }
 
@@ -1217,7 +1290,9 @@ export const downloadManager = {
 
   // 入队
   addSong,
+  addSongWithReceipt,
   addBatch,
+  addBatchWithReceipt,
 
   // 控制
   pauseTask,
@@ -1234,6 +1309,7 @@ export const downloadManager = {
   resumeStopped,
   redownloadTasksByIds,
   setTaskQuality,
+  setTaskScript,
   switchSource,
   pauseAll,
   resumeAll,

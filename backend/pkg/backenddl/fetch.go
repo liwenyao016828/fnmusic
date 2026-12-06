@@ -434,6 +434,11 @@ func lxReason(state string) string {
 // CanDownload 判断这条任务现在有没有可能被取到（接口层用它在提交时给出
 // 明确的 no_channel，而不是让任务排队后再失败）。
 func (cfg FetcherConfig) CanDownload(it Item) bool {
+	// 指定了音源脚本：能不能下只取决于洛雪宿主，别让原生/外挂池的存在
+	// 把它「放行」进来再在下的时候才发现宿主没开。
+	if it.PinScript != "" {
+		return cfg.Lx != nil && cfg.lxState() == "ready"
+	}
 	channels := cfg.channelsOf()
 	if strings.TrimSpace(it.Platform) != "" && strings.TrimSpace(it.PlatformID) != "" &&
 		config.ChannelEnabled(channels, config.DLChannelNative) && cfg.Pool != nil {
@@ -560,12 +565,16 @@ func NewFetcher(cfg FetcherConfig) Fetcher {
 		// 按「实际档位从高到低」挨个试：解析成功不等于能下（CDN 403、试听片段、
 		// 直链过期都是常见的），换下一条比让整首歌失败划算。
 		var failures []string
-		downgraded := false // 坏流降档一轮只做一次，不许来回降
+		downgraded := false    // 坏流降档一轮只做一次，不许来回降
+		sameTierTried := false // 坏流「同档换源」也只试一次
+		// 已经试过的直链：第二腿补探时据此跳过重复候选（同一条 CDN 链接必然再失败）。
+		tried := make(map[string]bool, len(attempts))
 		for i, a := range attempts {
 			// 每条候选单独留痕：失败的用户反馈多是「换了源还是不行」，
 			// 只有逐条记录才能回答「到底试了几家、各家怎么挂的」。
 			logf("[BACKEND-DL] 尝试 %d/%d：%s 档位 %s（域名 %s）",
 				i+1, len(attempts), orDash(a.label), orDash(a.tier), applog.HostOf(a.url))
+			tried[a.url] = true
 			res, derr := runAttempt(ctx, client, cfg, it, a)
 			if derr == nil {
 				logf("[BACKEND-DL] 取音成功：%s 档位 %s（域名 %s）→ %s",
@@ -575,6 +584,26 @@ func NewFetcher(cfg FetcherConfig) Fetcher {
 			logf("[BACKEND-DL] 该候选失败：%s 档位 %s（域名 %s）：%v",
 				orDash(a.label), orDash(a.tier), applog.HostOf(a.url), derr)
 			failures = append(failures, fmt.Sprintf("%s/%s：%v", a.channel, firstNonEmpty(a.tier, "?"), derr))
+			// 坏流先换源、同档再来一次：同档位的另一条候选（别家音源）往往是
+			// 另一条转码链路，坏流通常只坏这一家。这比直接降档划算 —— 用户要的是
+			// 无损，换一家无损能拿到就没必要降 320k。一轮只试一次，不许逐条重放。
+			if isCorruptLossless(derr) && !sameTierTried {
+				if same := sameTierRemaining(attempts[i+1:], a.tier); same != nil {
+					sameTierTried = true
+					logf("[BACKEND-DL] 无损流损坏，同档换源再试一次：%s（域名 %s）",
+						orDash(same.label), applog.HostOf(same.url))
+					tried[same.url] = true
+					res2, derr2 := runAttempt(ctx, client, cfg, it, *same)
+					if derr2 == nil {
+						logf("[BACKEND-DL] 同档换源取音成功：%s 档位 %s（域名 %s）→ %s",
+							orDash(same.label), orDash(res2.Quality), applog.HostOf(same.url), res2.Path)
+						return res2, nil
+					}
+					logf("[BACKEND-DL] 同档换源也失败：%s 档位 %s（域名 %s）：%v",
+						orDash(same.label), orDash(same.tier), applog.HostOf(same.url), derr2)
+					failures = append(failures, fmt.Sprintf("%s/%s：%v", same.channel, firstNonEmpty(same.tier, "?"), derr2))
+				}
+			}
 			// 无损坏流（帧 CRC 不过）→ 直链本身是坏的，重试同档没意义；
 			// 320K 是另一条编码链路，通常完好 —— 允许降档时降到 320k 再试一次。
 			// 坏流降档要能**逐级**走完 320k → 128k：只降一次时，若 320k 那条
@@ -598,6 +627,7 @@ func NewFetcher(cfg FetcherConfig) Fetcher {
 				if next := bestLowerRemaining(attempts[i+1:], a.tier); next != nil {
 					logf("[BACKEND-DL] 无损流损坏，改试计划内的 %s 候选：%s（域名 %s）",
 						orDash(next.tier), orDash(next.label), applog.HostOf(next.url))
+					tried[next.url] = true
 					res2, derr2 := runAttempt(ctx, client, cfg, it, *next)
 					if derr2 == nil {
 						logf("[BACKEND-DL] 降档取音成功：%s 档位 %s（域名 %s）→ %s",
@@ -613,6 +643,7 @@ func NewFetcher(cfg FetcherConfig) Fetcher {
 					}
 					logf("[BACKEND-DL] 无损流损坏，尝试降档到 %s 再下一次：%s（域名 %s）",
 						lower, orDash(a.label), applog.HostOf(a.url))
+					tried[fb.url] = true
 					res2, derr2 := runAttempt(ctx, client, cfg, it, *fb)
 					if derr2 == nil {
 						logf("[BACKEND-DL] 降档取音成功：%s 档位 %s（域名 %s）→ %s",
@@ -629,6 +660,52 @@ func NewFetcher(cfg FetcherConfig) Fetcher {
 			}
 			if ctx.Err() != nil {
 				return Result{}, ctx.Err()
+			}
+		}
+		// ── 第二腿：全部失败之后，把没问过的渠道补问一遍 ──
+		//
+		// planAttempts 的设计是「问到顶就收工」：拿到无损直链后不再问后面的渠道。
+		// 省外呼的代价是——那条直链 403/断流时计划里只剩它，而没探过的渠道明明
+		// 能下，整首歌却直接失败（用户看到的是「换了源还是不行」，其实另一条路
+		// 根本没问）。这里补一轮全渠道探测（不受顺序影响，能收的档位都收），
+		// 跳过已经试过的 URL，再往下试一次。
+		//
+		// 只补这一轮、不递归；只在「一条候选都没成功」之后跑，正常路径不会多
+		// 一次外呼。档位上限仍由 probeAllChannels 按模式裁（「仅下载最高」只问
+		// 点名那一档）。
+		if ctx.Err() == nil {
+			alt, aerr := probeAllChannels(ctx, cfg, it)
+			if len(alt) > 0 {
+				fresh := make([]attempt, 0, len(alt))
+				for _, a := range alt {
+					if tried[a.url] {
+						continue
+					}
+					tried[a.url] = true
+					fresh = append(fresh, a)
+				}
+				if len(fresh) > 0 {
+					logf("[BACKEND-DL] 计划内 %d 条全部失败，补探其余渠道：%d 条新候选（%s）",
+						len(attempts), len(fresh), planSummary(fresh))
+				}
+				for i, a := range fresh {
+					logf("[BACKEND-DL] 补探尝试 %d/%d：%s 档位 %s（域名 %s）",
+						i+1, len(fresh), orDash(a.label), orDash(a.tier), applog.HostOf(a.url))
+					res, derr := runAttempt(ctx, client, cfg, it, a)
+					if derr == nil {
+						logf("[BACKEND-DL] 补探取音成功：%s 档位 %s（域名 %s）→ %s",
+							orDash(a.label), orDash(res.Quality), applog.HostOf(a.url), res.Path)
+						return res, nil
+					}
+					logf("[BACKEND-DL] 补探候选失败：%s 档位 %s（域名 %s）：%v",
+						orDash(a.label), orDash(a.tier), applog.HostOf(a.url), derr)
+					failures = append(failures, fmt.Sprintf("%s/%s：%v", a.channel, firstNonEmpty(a.tier, "?"), derr))
+					if ctx.Err() != nil {
+						return Result{}, ctx.Err()
+					}
+				}
+			} else if aerr != nil {
+				logf("[BACKEND-DL] 补探其余渠道失败：%v", aerr)
 			}
 		}
 		logf("[BACKEND-DL] 全部候选失败（共 %d 条）：%s", len(failures), strings.Join(failures, "；"))
@@ -683,6 +760,12 @@ func planAttempts(ctx context.Context, cfg FetcherConfig, it Item) ([]attempt, e
 	}
 	ceil := ceilingRank(tiers)
 	channels := cfg.applyStrategy(cfg.channelsOf())
+	// 用户指定了音源脚本：只走洛雪、且只问这一个脚本。
+	// 不做「先试原生再退回」的兜底 —— 点的是「用这个源下」，
+	// 悄悄换源会把「这个源其实下不了」这个更有用的信息藏起来。
+	if it.PinScript != "" {
+		channels = []string{config.DLChannelLx}
+	}
 	if len(channels) == 0 {
 		return nil, fmt.Errorf("没有启用任何取音渠道")
 	}
@@ -757,6 +840,10 @@ func planAttempts(ctx context.Context, cfg FetcherConfig, it Item) ([]attempt, e
 				break
 			}
 			scripts := cfg.scripts()
+			if it.PinScript != "" {
+				// 只问用户点名的那一个脚本；其余脚本即使启用也不问。
+				scripts = []string{it.PinScript}
+			}
 			want := tiers[0]
 			// 「仅下载最高」对洛雪候选同样成立：script 声明或字节数推出来
 			// 是低档的（tier != want）直接不要；unproven（探测没结论）保留 ——
@@ -897,6 +984,12 @@ func planAttempts(ctx context.Context, cfg FetcherConfig, it Item) ([]attempt, e
 
 	if len(attempts) == 0 {
 		msg := "没有拿到任何可用直链"
+		if it.PinScript != "" {
+			// 用户指定了音源：把「是这个源没给」说清楚，
+			// 不要笼统地报「所有渠道都没有」——那会让人以为别的源也试过了。
+			msg = fmt.Sprintf("指定的音源「%s」没给出可下载的直链",
+				strings.TrimSuffix(it.PinScript, ".js"))
+		}
 		if len(notes) > 0 {
 			msg += "：" + strings.Join(notes, "；")
 		}
@@ -940,6 +1033,47 @@ func planAttempts(ctx context.Context, cfg FetcherConfig, it Item) ([]attempt, e
 		out = append(out, a)
 	}
 	return out, nil
+}
+
+// Link 是一条「已取到、可以直接交给下载器」的直链，附带它来自哪条渠道。
+//
+// 与 Result 的区别：Result 是**落盘之后**的结论（带 path 与盘上实际档位），
+// Link 只到「取链」这一步。Live 替换、歌曲修复这类「直链自己拿着、落盘由
+// 别的入口按原路径覆盖」的调用方要的正是后者。
+type Link struct {
+	URL     string
+	Tier    string // 实际档位（能回读就用回读值，回读不到才是声明值）
+	Source  string // 平台/音源短码（可能是 `lx:mg`，也可能是 musicdl 的源短码）
+	Channel string // native / lx / dl
+	Label   string // 排障用：「native/wy」「lx/全豆要」
+}
+
+// BestLink 按用户排的渠道顺序给一首已核验的曲目取一条最优直链（不落盘）。
+//
+// 就是 planAttempts 的薄封装，取排序后的第一条 —— 排序规则（实际档位优先、
+// 冷却中的源垫底）已经在那边定死，这里不再另立一套。
+//
+// 它解决的是「同一个录音，从哪条渠道拿」：`it.Platform` / `it.PlatformID` 是
+// **已经被核验过的身份**（Live 替换的候选是网易云 credit 认定过的原唱录音），
+// 这里扩出来的只有取音渠道，不是换一首歌 —— 洛雪与外挂池的候选必须先过
+// pickLxSong / pickUnifiedSong 的同名同版判据才会被收进来，判据不在这个函数里。
+func (cfg FetcherConfig) BestLink(ctx context.Context, it Item) (Link, error) {
+	attempts, err := planAttempts(ctx, cfg, it)
+	if err != nil {
+		return Link{}, err
+	}
+	if len(attempts) == 0 {
+		// planAttempts 已经会在拿不到任何直链时返回错误，这里只是不信任空表。
+		return Link{}, errors.New("没有拿到任何可用直链")
+	}
+	best := attempts[0]
+	return Link{
+		URL:     best.url,
+		Tier:    best.tier,
+		Source:  firstNonEmpty(best.source, it.Platform),
+		Channel: best.channel,
+		Label:   best.label,
+	}, nil
 }
 
 // ── 降级兜底（平台没有那一档时用它实际有的） ──────────────────────────
@@ -1289,6 +1423,26 @@ func bestLowerRemaining(rest []attempt, tier string) *attempt {
 	return best
 }
 
+// sameTierRemaining 在剩余候选里找一条**同档位**的候选（且不是同一条直链）。
+//
+// 坏流是「这一家的这条直链坏了」，不是「这个档位不存在」：酷我的无损就常是
+// 「文件头正常、正文坏帧」，而别家音源的同档直链往往是另一条转码链路、完好。
+// 所以坏流之后的顺序必须是「先换源同档，再降档」—— 用户要的是无损，换一家
+// 能拿到就没必要降 320k。
+func sameTierRemaining(rest []attempt, tier string) *attempt {
+	for i := range rest {
+		a := &rest[i]
+		if strings.TrimSpace(a.url) == "" {
+			continue
+		}
+		if a.tier != tier {
+			continue
+		}
+		return a
+	}
+	return nil
+}
+
 // corruptLowerTiers 给出「坏流之后值得再试的档位」，从高到低。
 //
 // 只对无损档有意义：320k 坏流不再往 128k 降（音质落差太大，用户宁可不下载）。
@@ -1305,6 +1459,64 @@ func (cfg FetcherConfig) corruptFallback(ctx context.Context, a attempt, it Item
 	return cfg.corruptFallbackTo(ctx, a, it, online.Tier320k)
 }
 
+// corruptFallbackViaChannels 在原生解析给不出低档直链时，改问洛雪脚本与下载源池。
+//
+// 2026-12-03 的真实案例：浪漫爱 / 启程 / 我还想她 三首 QQ 音乐的歌，无损直链下
+// 回来是坏流，降档时原生解析恒回「曲目在该平台不可播放」（QQ 未登录不给定档直链），
+// 而坏掉的那条本来就是洛雪脚本给的 —— 却从没回头让同一个脚本按 320k 再给一次。
+// 结果三首全部整首失败，用户看到的就是「下载失败」。
+//
+// 顺序：① 洛雪（坏流来自脚本，同一首按低档再问最直接）② 下载源池（逐源回搜同名
+// 同版）。只接受「能证明可下」且档位不高于目标的候选；拿不到就返回 nil，由调用方
+// 继续往更低档试。
+func (cfg FetcherConfig) corruptFallbackViaChannels(ctx context.Context, a attempt, it Item, lower string) *attempt {
+	plat := strings.ToLower(strings.TrimSpace(it.Platform))
+	want := online.TierRank(lower)
+
+	// ① 洛雪
+	if cfg.Lx != nil && plat != "" && !strings.HasPrefix(plat, "lx:") {
+		if cands, err := cfg.Lx.ResolveCandidates(ctx, plat, lxInfoFromItem(it), lower, cfg.scripts()); err == nil {
+			lxAs := lxAttempts(cands, lower, it.Duration, plat, cfg)
+			for i := range lxAs {
+				la := &lxAs[i]
+				if la.unproven || online.TierRank(la.tier) > want {
+					continue
+				}
+				if cfg.Logf != nil {
+					cfg.Logf("[BACKEND-DL] 坏流降档改问洛雪：%s - %s 按 %s 拿到 %s（%s）",
+						it.Singer, it.Name, lower, la.tier, la.label)
+				}
+				na := a
+				na.url, na.tier, na.size = la.url, la.tier, la.size
+				na.channel, na.source, na.label = la.channel, la.source, la.label+"(坏流降"+la.tier+")"
+				na.score, na.unproven = scoreOf(la.tier, ""), false
+				return &na
+			}
+		}
+	}
+
+	// ② 下载源池
+	for _, p := range cfg.dlSources() {
+		r := probeOneMusicDLSource(ctx, cfg, it, p, []string{lower})
+		for i := range r.attempts {
+			da := &r.attempts[i]
+			if da.unproven || online.TierRank(da.tier) > want {
+				continue
+			}
+			if cfg.Logf != nil {
+				cfg.Logf("[BACKEND-DL] 坏流降档改问下载源：%s - %s 按 %s 拿到 %s（%s）",
+					it.Singer, it.Name, lower, da.tier, da.label)
+			}
+			na := a
+			na.url, na.tier, na.size = da.url, da.tier, da.size
+			na.channel, na.source, na.label = da.channel, da.source, da.label+"(坏流降"+da.tier+")"
+			na.score, na.unproven = scoreOf(da.tier, ""), false
+			return &na
+		}
+	}
+	return nil
+}
+
 // corruptFallbackTo 在坏流后按**指定**档位重解析一次。
 func (cfg FetcherConfig) corruptFallbackTo(ctx context.Context, a attempt, it Item, lower string) *attempt {
 	tier := strings.ToLower(strings.TrimSpace(a.tier))
@@ -1315,14 +1527,14 @@ func (cfg FetcherConfig) corruptFallbackTo(ctx context.Context, a attempt, it It
 		return nil // 有损档（320k/128k…）：无更低目标
 	}
 	plat := strings.ToLower(strings.TrimSpace(it.Platform))
-	if cfg.Pool == nil || plat == "" || strings.HasPrefix(plat, "lx:") || strings.TrimSpace(it.PlatformID) == "" {
-		if cfg.Logf != nil {
-			cfg.Logf("[BACKEND-DL] 坏流降档放弃：无原生解析入口（pool=%v plat=%q id=%q）", cfg.Pool != nil, plat, it.PlatformID)
-		}
-		return nil // 没有原生解析入口（洛雪伪源/缺平台 id）就无处重解析
-	}
 	if lower == "" {
 		lower = online.Tier320k
+	}
+	if cfg.Pool == nil || plat == "" || strings.HasPrefix(plat, "lx:") || strings.TrimSpace(it.PlatformID) == "" {
+		if cfg.Logf != nil {
+			cfg.Logf("[BACKEND-DL] 坏流降档不走原生：无原生解析入口（pool=%v plat=%q id=%q），改问洛雪/下载源", cfg.Pool != nil, plat, it.PlatformID)
+		}
+		return cfg.corruptFallbackViaChannels(ctx, a, it, lower)
 	}
 	// 渠道无关重解析：坏的是**直链**，不是渠道。优先按原曲平台问（命中率最高），
 	// 问不到再退回这条候选自己的渠道（musicdl 源 bobian/kw/mg…）——
@@ -1331,10 +1543,10 @@ func (cfg FetcherConfig) corruptFallbackTo(ctx context.Context, a attempt, it It
 	res, usedSrc, err := cfg.reResolveForLower(ctx, plat, it, a, lower)
 	if err != nil || res == nil || strings.TrimSpace(res.URL) == "" {
 		if cfg.Logf != nil {
-			cfg.Logf("[BACKEND-DL] 坏流降档失败：%s/%s 按 %s 重解析 %s 失败：%v",
-				a.channel, firstNonEmpty(a.tier, "?"), lower, plat, err)
+			cfg.Logf("[BACKEND-DL] 坏流降档：原生解析按 %s 重解析 %s 没成（%v），改问洛雪/下载源",
+				lower, plat, err)
 		}
-		return nil
+		return cfg.corruptFallbackViaChannels(ctx, a, it, lower)
 	}
 	t := strings.ToLower(strings.TrimSpace(res.Tier))
 	if t == "" {

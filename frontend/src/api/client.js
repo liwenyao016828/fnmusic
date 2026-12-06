@@ -176,6 +176,19 @@ export const SourcesAPI = {
   delete: (id) => api.delete(`/sources/${encodeURIComponent(id)}`).then(res => res.data),
   // 批量删除（用于「一键清理失效音源」）
   batchDelete: (ids) => api.post('/sources/batch_delete', { ids }).then(res => res.data),
+  // 洛雪脚本的成功率记账（每个脚本被问了几轮、交回几次）——
+  // 设置页用它说明「自动挑前 N 个」到底挑了谁，见 AppSettings 的 lxSourceTitle。
+  lxScripts: () => api.get('/lx/scripts').then(res => res.data),
+
+  // ── 每日成绩单（2026-12-02 用户：每天每小时测一次，记录每天成功率最高的 5 个，
+  // 每日自动启动前 5 个音源，每日排序）──
+  // setPool：**整批**写启用池，顺序即优先级（setActive 只能追加到池尾 / 摘掉一个）
+  setPool: (ids) => api.post('/sources/pool', { ids }).then(res => res.data),
+  // reportProbe：上报测速成绩，ok/fail 是**次数**；服务端按天记账（见 probestat.go）
+  reportProbe: (items) => api.post('/sources/probe/report', { items }, { timeout: 8000 }).then(res => res.data),
+  // probeStats：成绩单 + 今日建议名单（days 缺省 1，top 缺省 5）
+  probeStats: (days = 1, top = 5) =>
+    api.get('/sources/probe/stats', { params: { days, top } }).then(res => res.data),
 
   // ── 「按服务地址」接入的音源（服务型，后端直连，不执行第三方 JS）──
   apiList: () => api.get('/sources/api').then(res => res.data),
@@ -684,6 +697,8 @@ export const MonitorAPI = {
   remove: (id) => api.delete(`/monitors/${encodeURIComponent(id)}`).then(res => res.data),
   discover: (id, payload) => api.post(`/monitors/${encodeURIComponent(id)}/discover`, payload).then(res => res.data),
   run: (id) => api.post(`/monitors/${encodeURIComponent(id)}/run`).then(res => res.data),
+  /** 停止当前监控轮次（不关闭订阅） */
+  stop: (id) => api.post(`/monitors/${encodeURIComponent(id)}/stop`).then(res => res.data),
   preview: (payload) => api.post('/monitor/preview', payload).then(res => res.data),
   tracks: (params = {}) => api.get('/monitor/tracks', { params }).then(res => res.data),
   /** 补下载完成后回写曲目状态：{monitor_id, status?, items:[{source,song_id,file_path?}]} */

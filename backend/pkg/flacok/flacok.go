@@ -45,6 +45,11 @@ type streamInfo struct {
 	sampleRate int // Hz
 	channels   int
 	bps        int // 采样位宽
+	// totalSamples 是 STREAMINFO 里声明的「整首多少个采样」。0 = 编码器没填
+	// （合法，规范允许），这时只能靠帧数与 CRC 判断完整性。
+	//
+	// 它在 2026-12-03 多了一个用途：判断尾部那几字节是附加数据还是真坏流。
+	totalSamples uint64
 }
 
 // ValidateFile 校验 path 指向的 FLAC 文件是否完好。
@@ -136,6 +141,10 @@ func Validate(r io.Reader) error {
 			// 直接跳过 —— PICTURE 可能好几 MB，不能整块读进内存。
 			if n, err := br.r.Discard(length); err != nil || n != length {
 				return ErrHeaderCorrupt
+			} else {
+				// 跳过的块也要计入偏移，否则报错里的「第几字节」会少算元数据长度
+				// （PICTURE 动辄几 MB，差得离谱）。
+				br.consumed += int64(n)
 			}
 		}
 		if last {
@@ -148,19 +157,31 @@ func Validate(r io.Reader) error {
 
 	// ── 音频帧 ──
 	frames := 0
+	var samplesDone uint64 // 逐帧累计已解出的采样数，与 si.totalSamples 对账
 	for {
-		ok, err := nextFrame(br, si)
+		ok, blockSize, err := nextFrame(br, si, samplesDone)
 		if err != nil {
-			return err
+			// 带上帧序：真坏流（正文中间断掉）与尾部附加数据（可能是好文件被误判）
+			// 只看错误类型分不开，得知道坏在第几帧。
+			return fmt.Errorf("%w（第 %d 帧）", err, frames+1)
 		}
 		if !ok {
 			break
 		}
 		frames++
+		samplesDone += uint64(blockSize)
 	}
 	if frames == 0 {
 		// 只有元数据没有音频帧 = 只下了一小截（或根本是提示音频）
 		return fmt.Errorf("%w：没有任何音频帧", ErrFrameCorrupt)
+	}
+	// 与 STREAMINFO 声明的总采样数对账：编码器填了总数时，帧走完却不够数
+	// 就说明文件在帧边界处被截断了（这种情况只看「有没有走完一帧」看不出来，
+	// 帧本身是完整的好帧）。totalSamples == 0 表示编码器没填，无从对账，
+	// 只能信帧结构。
+	if si.totalSamples > 0 && samplesDone < si.totalSamples {
+		return fmt.Errorf("%w：提前结束（已解 %d/%d 个采样，第 %d 帧之后就没有了）",
+			ErrFrameCorrupt, samplesDone, si.totalSamples, frames)
 	}
 	return nil
 }
@@ -176,7 +197,9 @@ func parseStreamInfo(data []byte) streamInfo {
 	sampleRate := int(v >> 44 & 0xFFFFF)
 	channels := int(v>>41&0x7) + 1
 	bps := int(v>>36&0x1F) + 1
-	return streamInfo{sampleRate: sampleRate, channels: channels, bps: bps}
+	// 总采样数 36 位，紧跟采样位宽之后。0 表示编码器没填，合法。
+	totalSamples := v & 0xFFFFFFFFF
+	return streamInfo{sampleRate: sampleRate, channels: channels, bps: bps, totalSamples: totalSamples}
 }
 
 // skipID3 跳过文件最前面可能有的 ID3v2 标签（10 字节头 + 同步安全长度）。
@@ -205,13 +228,14 @@ func skipID3(br *bitReader) {
 	}
 }
 
-// nextFrame 走一帧。返回 (false, nil) 表示流已经干净地结束（遇到尾部标签或 EOF
-// 且此前已有帧）；返回 (false, err) 表示这一帧坏了。
-func nextFrame(br *bitReader, si streamInfo) (bool, error) {
+// nextFrame 走一帧。返回 (false, 0, nil) 表示流已经干净地结束（遇到尾部标签
+// 或 EOF 且此前已有帧）；返回 (false, 0, err) 表示这一帧坏了；成功时第二个
+// 返回值是这一帧的块长（采样数），供调用方累计后与 STREAMINFO 的总采样数对账。
+func nextFrame(br *bitReader, si streamInfo, samplesDone uint64) (bool, int, error) {
 	// 尾部标签：有些工具会在 FLAC 后面追加 APEv2 / ID3 / Lyrics3 标签。
 	// 它们不是音频帧，看到就当正常结束，否则会把好文件判坏。
 	if br.peekTag() {
-		return false, nil
+		return false, 0, nil
 	}
 
 	br.startFrame()
@@ -221,16 +245,22 @@ func nextFrame(br *bitReader, si streamInfo) (bool, error) {
 	if err != nil {
 		if br.committed {
 			// 已经进到帧里却读不到内容：这一帧被截断了（文件不完整）。
-			return false, fmt.Errorf("%w：帧内数据被截断", ErrFrameCorrupt)
+			return false, 0, fmt.Errorf("%w：帧内数据被截断", ErrFrameCorrupt)
 		}
-		return false, nil // 流在帧边界处结束（正常）
+		return false, 0, nil // 流在帧边界处结束（正常）
 	}
 	if sync != 0x3FFE {
-		// 剩下的字节连一个最短帧头都放不下 → 是收尾的补齐位，正常结束。
-		if br.atTailPadding() {
-			return false, nil
+		// 剩下的字节连一个最短帧头都放不下 → 是收尾的补齐位，正常结束；
+		// 或者帧已经走满整首（STREAMINFO 声明的总采样数），后面的字节只是
+		// 附加数据（QQ 音乐经洛雪的无损会在末尾统一多挂 14 字节）。
+		if br.atTailPadding(si, samplesDone) {
+			return false, 0, nil
 		}
-		return false, fmt.Errorf("%w：同步码丢失（0x%04X）", ErrFrameCorrupt, sync)
+		// 报「还剩多少字节」是排障的关键：只剩几字节是尾部补齐位（可能是误判），
+		// 还剩几百 KB 就是正文中间断了（真坏流）。只报 0x3C00 时分不清这两者
+		// —— 2026-12-02 海芋恋那条 kw 无损就因此没法当场判定。
+		return false, 0, fmt.Errorf("%w：同步码丢失（0x%04X，偏移 %d 字节，之后还剩 %s）",
+			ErrFrameCorrupt, sync, br.consumed, describeRest(br))
 	}
 	// 到这里已经确认「这是一帧的开头」。此后任何一次读失败都意味着**这一帧**
 	// 没走完 —— 文件被截断了，不是「流干净地结束」。
@@ -243,57 +273,57 @@ func nextFrame(br *bitReader, si streamInfo) (bool, error) {
 	// 走完」，而只有真正进到帧里之后才谈得上「走完」。
 	br.markInFrame()
 	if err := br.wantZeroBit("帧头保留位"); err != nil {
-		return false, fmt.Errorf("%w：帧头被截断或保留位非 0", ErrFrameCorrupt)
+		return false, 0, fmt.Errorf("%w：帧头被截断或保留位非 0", ErrFrameCorrupt)
 	}
 	blockingStrategy, err := br.readBits(1)
 	if err != nil {
-		return false, fmt.Errorf("%w：帧头被截断", ErrFrameCorrupt)
+		return false, 0, fmt.Errorf("%w：帧头被截断", ErrFrameCorrupt)
 	}
 	_ = blockingStrategy // 只影响帧号语义，不影响走帧长度
 
 	blockSizeCode, err := br.readBits(4)
 	if err != nil {
-		return false, fmt.Errorf("%w：帧头被截断", ErrFrameCorrupt)
+		return false, 0, fmt.Errorf("%w：帧头被截断", ErrFrameCorrupt)
 	}
 	sampleRateCode, err := br.readBits(4)
 	if err != nil {
-		return false, fmt.Errorf("%w：帧头被截断", ErrFrameCorrupt)
+		return false, 0, fmt.Errorf("%w：帧头被截断", ErrFrameCorrupt)
 	}
 	channelAssignment, err := br.readBits(4)
 	if err != nil {
-		return false, fmt.Errorf("%w：帧头被截断", ErrFrameCorrupt)
+		return false, 0, fmt.Errorf("%w：帧头被截断", ErrFrameCorrupt)
 	}
 	sampleSizeCode, err := br.readBits(3)
 	if err != nil {
-		return false, fmt.Errorf("%w：帧头被截断", ErrFrameCorrupt)
+		return false, 0, fmt.Errorf("%w：帧头被截断", ErrFrameCorrupt)
 	}
 	if err := br.wantZeroBit("帧头保留位"); err != nil {
-		return false, fmt.Errorf("%w：帧头被截断或保留位非 0", ErrFrameCorrupt)
+		return false, 0, fmt.Errorf("%w：帧头被截断或保留位非 0", ErrFrameCorrupt)
 	}
 
 	channels, sideChannel, err := channelCount(channelAssignment)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	bitsPerSample, err := sampleSize(sampleSizeCode, si)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 
 	// UTF-8 编码的帧号（定长块）或采样号（变长块），最多 7 字节
 	if _, err := br.readUTF8Number(); err != nil {
 		if errors.Is(err, errBadUTF8) {
-			return false, fmt.Errorf("%w：帧号编码非法", ErrFrameCorrupt)
+			return false, 0, fmt.Errorf("%w：帧号编码非法", ErrFrameCorrupt)
 		}
-		return false, fmt.Errorf("%w：帧号被截断", ErrFrameCorrupt)
+		return false, 0, fmt.Errorf("%w：帧号被截断", ErrFrameCorrupt)
 	}
 
 	blockSize, err := readBlockSize(br, blockSizeCode)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	if err := skipSampleRate(br, sampleRateCode, si); err != nil {
-		return false, err
+		return false, 0, err
 	}
 
 	// 帧头 CRC-8（覆盖到 CRC-8 字节之前的所有帧头字节）。
@@ -302,10 +332,10 @@ func nextFrame(br *bitReader, si streamInfo) (bool, error) {
 	gotCRC8, ok := br.readFrameByte()
 	br.inHeader = false
 	if !ok {
-		return false, fmt.Errorf("%w：帧头被截断", ErrFrameCorrupt)
+		return false, 0, fmt.Errorf("%w：帧头被截断", ErrFrameCorrupt)
 	}
 	if gotCRC8 != wantCRC8 {
-		return false, fmt.Errorf("%w：帧头 CRC-8 不符（%02X != %02X）", ErrFrameCorrupt, gotCRC8, wantCRC8)
+		return false, 0, fmt.Errorf("%w：帧头 CRC-8 不符（%02X != %02X）", ErrFrameCorrupt, gotCRC8, wantCRC8)
 	}
 
 	// ── 子帧 ──
@@ -315,7 +345,7 @@ func nextFrame(br *bitReader, si streamInfo) (bool, error) {
 			width++ // 边声道比采样位宽多一位
 		}
 		if err := skipSubframe(br, blockSize, width); err != nil {
-			return false, err
+			return false, 0, err
 		}
 	}
 
@@ -326,17 +356,17 @@ func nextFrame(br *bitReader, si streamInfo) (bool, error) {
 	wantCRC16 := br.crc16
 	hi, ok := br.readByteNoCRC()
 	if !ok {
-		return false, fmt.Errorf("%w：帧尾被截断", ErrFrameCorrupt)
+		return false, 0, fmt.Errorf("%w：帧尾被截断", ErrFrameCorrupt)
 	}
 	lo, ok := br.readByteNoCRC()
 	if !ok {
-		return false, fmt.Errorf("%w：帧尾被截断", ErrFrameCorrupt)
+		return false, 0, fmt.Errorf("%w：帧尾被截断", ErrFrameCorrupt)
 	}
 	gotCRC16 := uint16(hi)<<8 | uint16(lo)
 	if gotCRC16 != wantCRC16 {
-		return false, fmt.Errorf("%w：整帧 CRC-16 不符（%04X != %04X）", ErrFrameCorrupt, gotCRC16, wantCRC16)
+		return false, 0, fmt.Errorf("%w：整帧 CRC-16 不符（%04X != %04X）", ErrFrameCorrupt, gotCRC16, wantCRC16)
 	}
-	return true, nil
+	return true, blockSize, nil
 }
 
 // channelCount 把 4 位声道赋值码拆成「声道数」与「哪一路是差值声道」。

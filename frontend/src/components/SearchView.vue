@@ -41,8 +41,8 @@
         <div class="flex flex-wrap items-center gap-2.5 rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-2.5 text-[11px] leading-relaxed text-amber-900">
           <Radio class="w-3.5 h-3.5 shrink-0 text-amber-600" />
           <span class="min-w-0 flex-1">
-            <b class="text-amber-700">还没有可用的音源</b> —— 搜索、榜单、歌单、歌词都能正常用，
-            只有<b>播放和下载</b>需要导入音源。
+            <b class="text-amber-700">浏览器还没有导入音源</b> —— 搜索、榜单、歌单、歌词都能正常用；
+            播放需要导入音源，下载由<b>后台队列</b>执行（后台渠道可用即可）。
           </span>
           <button
             @click="emit('navigate', 'sources')"
@@ -2616,12 +2616,51 @@ function checkSongsDownloaded(songs) {
   downloadManager.checkSongsDownloaded(songs)
 }
 
+// 后台回执 → 一句诚实的提示。
+//
+// 2026-12-03 修复：以前 addSong 之后立刻 `notifyOk('已将…加入队列')`，可那句话在
+// 提交之前就说了 —— 后台回 no_channel / 队列已满时不收，用户看到的是「已加入」
+// 加任务列表里一条失败（或者干脆什么都没有）。现在等 submitProvisional 的汇总，
+// 按 added / duplicate / skipped 分开说。
+function reportEnqueue(receipt, { count = 1, label = '', suffix = '' } = {}) {
+  Promise.resolve(receipt).then((r) => {
+    const res = r || {}
+    const added = res.added || 0
+    const dup = res.duplicate || 0
+    const skipped = res.skipped || 0
+    const subject = label || `这 ${count} 首`
+    if (res.error) {
+      notifyFail(`后台没有接收${subject}：${res.error}`)
+      return
+    }
+    if (!added && !dup && !skipped) {
+      notifyFail(`后台没有返回入队结果，请到下载页确认${subject}是否在队列里`)
+      return
+    }
+    if (!added && dup && !skipped) {
+      notify(`${subject}已经在下载队列里了`)
+      return
+    }
+    if (added && !dup && !skipped) {
+      notifyOk(count > 1 ? `已加入 ${added} 首歌曲到后台下载队列` : `已将${subject}加入后台下载队列${suffix}`)
+      return
+    }
+    const parts = []
+    if (added) parts.push(`加入 ${added} 首`)
+    if (dup) parts.push(`已在队列 ${dup} 首`)
+    if (skipped) parts.push(`后台未接收 ${skipped} 首（原因见下载页任务）`)
+    const text = parts.join('，')
+    if (added) notifyOk(text)
+    else notifyFail(text)
+  }).catch((e) => {
+    notifyFail(`提交到后台失败：${e?.message || '未知错误'}`)
+  })
+}
+
 function downloadSingleSong(song) {
-  if (!hasActiveSource.value && song.source !== 'nas') {
-    // 页面上方本来就有「还没有可用的音源 → 导入音源」提示条，这里只需说明这次点击为什么没生效
-    notifyFail('下载需要先导入音源 —— 点上方「导入音源」')
-    return
-  }
+  // 取音在后台做：浏览器没导入洛雪音源，不代表这一首下不了 —— 后端原生渠道、
+  // 服务端洛雪宿主、外挂池任意一条可用就够。所以这里不再按「浏览器有没有音源」
+  // 硬拦（2026-12-03 修复），只拦「后台明确报告不可用」这一种，其余交给回执。
   const blocked = downloadManager.enqueueBlockReason.value
   if (blocked) {
     notifyFail(`后台下载当前不可用：${blocked}`)
@@ -2629,8 +2668,8 @@ function downloadSingleSong(song) {
   }
   // NAS 本地曲目不涉及在线音质，直接入队
   if (song.source === 'nas') {
-    downloadManager.addSong(song, sourceIdFor(song.source), false)
-    notifyOk(`已将《${song.name}》加入后台下载队列`)
+    const { done } = downloadManager.addSongWithReceipt(song, sourceIdFor(song.source), false)
+    reportEnqueue(done, { label: `《${song.name}》` })
     return
   }
   // 在线曲目：先让用户确认音质（档位来自官方协议的真实查询结果）
@@ -2649,19 +2688,14 @@ function onQualityConfirm({ quality, remember }) {
     return
   }
   if (remember) downloadManager.setAllQuality(quality)
-  downloadManager.addSong(song, sourceIdFor(song.source), false, quality)
+  const { done } = downloadManager.addSongWithReceipt(song, sourceIdFor(song.source), false, quality)
   const tip = isHighestQuality(quality) ? '' : ` · ${qualityLabel(quality)}`
-  notifyOk(`已将《${song.name}》加入后台下载队列${tip}`)
+  reportEnqueue(done, { label: `《${song.name}》`, suffix: tip })
 }
 
 function batchDownloadAll() {
   const list = activeSongList.value
   if (!list.length) return
-
-  if (!hasActiveSource.value && list.some(s => s.source !== 'nas')) {
-    notifyFail('批量下载需要先导入音源 —— 点上方「导入音源」')
-    return
-  }
 
   const blocked = downloadManager.enqueueBlockReason.value
   if (blocked) {
@@ -2669,8 +2703,14 @@ function batchDownloadAll() {
     return
   }
   // 批量：每首按自己的平台挑源（池有序 → 命中优先级最高的那个）
-  downloadManager.addBatch(list, poolIds.value[0] || '', false, (song) => sourceIdFor(song.source))
-  notifyOk(`已添加 ${list.length} 首歌曲至后台下载队列`)
+  const { tasks, done } = downloadManager.addBatchWithReceipt(
+    list, poolIds.value[0] || '', false, (song) => sourceIdFor(song.source),
+  )
+  if (!tasks.length) {
+    notify(`这 ${list.length} 首都已经在下载队列里了`)
+    return
+  }
+  reportEnqueue(done, { count: tasks.length })
 }
 
 onMounted(async () => {

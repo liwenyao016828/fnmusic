@@ -156,7 +156,7 @@ func (i *Interceptor) autoDownload(fake string, t online.Track, trigger string) 
 		}
 	} else if !i.favAutoDownloadOn() {
 		if trigger == TriggerFavorite {
-			i.logf("[INTERCEPT] 收藏未发起下载 guid=%q：收藏自动下载开关未开启", fake)
+			i.logf("[INTERCEPT] 收藏未发起下载 %s guid=%q：收藏自动下载开关未开启", trackLabel(t.Title, t.Artist()), fake)
 		}
 		return
 	}
@@ -168,7 +168,7 @@ func (i *Interceptor) autoDownload(fake string, t online.Track, trigger string) 
 	claimed, scheduled, skipReason := i.beginDownload(fake)
 	if !claimed {
 		if trigger == TriggerFavorite {
-			i.logf("[INTERCEPT] 收藏未发起下载 guid=%q：%s", fake, skipReason)
+			i.logf("[INTERCEPT] 收藏未发起下载 %s guid=%q：%s", trackLabel(t.Title, t.Artist()), fake, skipReason)
 		}
 		return
 	}
@@ -223,8 +223,8 @@ func (i *Interceptor) autoDownload(fake string, t online.Track, trigger string) 
 			item.UpgradeNext = scheduled.UpgradeNext
 		}
 		if err := i.downloaded.Put(item); err != nil {
-			i.logf("[INTERCEPT] %s 文件已落盘但登记失败 guid=%q 路径=%q：%q",
-				triggerLabel(trigger), fake, item.Path, autoDownloadErrorText(err))
+			i.logf("[INTERCEPT] %s 文件已落盘但登记失败 %s guid=%q 路径=%q：%q",
+				triggerLabel(trigger), trackLabel(t.Title, t.Artist()), fake, item.Path, autoDownloadErrorText(err))
 			i.recordAutoDownload(online.AutoLogEntry{
 				Trigger: trigger, GUID: fake,
 				Title: t.Title, Artist: t.Artist(),
@@ -654,33 +654,33 @@ func (i *Interceptor) fallbackWant() string {
 // `ErrTierUnavailable` 负缓存进 `platform\x00id\x00<tier>`，裸 `Resolve` 的键
 // `platform\x00id` 又会被试听、搜索批解写上无关结论 —— 两个都不干净。
 // `Pool.ResolveBypassingLadderCache` 一个缓存都不碰，正是这里的语义。
-func (i *Interceptor) fallbackResolve(ctx context.Context, plat, platformID string) *online.Resolved {
+func (i *Interceptor) fallbackResolve(ctx context.Context, label, plat, platformID string) *online.Resolved {
 	if i.pool == nil || strings.TrimSpace(platformID) == "" {
 		return nil
 	}
 	want := i.fallbackWant()
 	res, err := i.pool.ResolveBypassingLadderCache(ctx, plat, platformID, want)
 	if err != nil || res == nil || strings.TrimSpace(res.URL) == "" {
-		i.logf("[INTERCEPT] 平台兜底也没拿到：%s/%s %v", plat, platformID, err)
+		i.logf("[INTERCEPT] 平台兜底也没拿到：%s（%s）：%v", label, plat, err)
 		return nil
 	}
 	tier := online.TierOfResolved(res)
 	if tier == "" {
 		// 平台给了链接却说不出档位（老解析器 mp3 又不给码率）：不知道是什么档，
 		// 就别声称「有音源」，老实失败 —— 下回来一个 128k 冒充无损更糟。
-		i.logf("[INTERCEPT] 平台兜底拿到链接但认不出档位：%s/%s", plat, platformID)
+		i.logf("[INTERCEPT] 平台兜底拿到链接但认不出档位：%s（%s）", label, plat)
 		return nil
 	}
 	// 降级只往低走：用户点名 128k 是为了省空间，平台「能给的」若是 320k
 	// 那是比他要的更好，但不是他要的。（自动档没有上限，want 为空时不受限。）
 	if want != "" && online.TierRank(tier) > online.TierRank(want) {
-		i.logf("[INTERCEPT] 平台兜底拿到 %s，比点名的 %s 更好，按原样失败：%s/%s", tier, want, plat, platformID)
+		i.logf("[INTERCEPT] 平台兜底拿到 %s，比点名的 %s 更好，按原样失败：%s（%s）", tier, want, label, plat)
 		return nil
 	}
 	if strings.TrimSpace(res.Tier) == "" {
 		res.Tier = tier // 让下游 a.Tier() / 打分都看到**实际**档位
 	}
-	i.logf("[INTERCEPT] 阶梯无档，平台兜底拿到 %s（%s/%s）", tier, plat, platformID)
+	i.logf("[INTERCEPT] 阶梯无档，平台兜底拿到 %s（%s · %s）", tier, label, plat)
 	return res
 }
 
@@ -829,10 +829,10 @@ func (i *Interceptor) collectDownloadAttemptsWith(ctx context.Context, t online.
 			n++
 			res, err := i.pool.ResolveLadder(ctx, c.Platform, c.PlatformID, tiers)
 			if err != nil {
-				i.logf("[INTERCEPT] %s 渠道候选解析失败：%s/%s %v", want, c.Platform, c.PlatformID, err)
+				i.logf("[INTERCEPT] %s 渠道候选解析失败：%s（%s）：%v", want, trackLabel(c.Title, c.Artist()), shortID(c.PlatformID), err)
 				// 阶梯全灭 ≠ 这条候选不能下：平台可能只是不给**点名的那一档**。
 				if i.fallbackAllows(err) {
-					if fres := i.fallbackResolve(ctx, c.Platform, c.PlatformID); fres != nil {
+					if fres := i.fallbackResolve(ctx, trackLabel(c.Title, c.Artist()), c.Platform, c.PlatformID); fres != nil {
 						push(want, c, fres)
 						if best >= ceiling {
 							return
@@ -877,11 +877,11 @@ func (i *Interceptor) collectDownloadAttemptsWith(ctx context.Context, t online.
 			res, err := i.pool.ResolveLadder(ctx, t.Platform, t.PlatformID, tiers)
 			if err != nil {
 				if ctx.Err() == nil {
-					i.logf("[INTERCEPT] 原生解析拿不到：%s/%s %v", t.Platform, t.PlatformID, err)
+					i.logf("[INTERCEPT] 原生解析拿不到：%s（%s）：%v", trackLabel(t.Title, t.Artist()), shortID(t.PlatformID), err)
 				}
 				// 阶梯问完仍拿不到时再用平台兜底（见 fallbackResolve 的说明）。
 				if ctx.Err() == nil && i.fallbackAllows(err) {
-					if fres := i.fallbackResolve(ctx, t.Platform, t.PlatformID); fres != nil {
+					if fres := i.fallbackResolve(ctx, trackLabel(t.Title, t.Artist()), t.Platform, t.PlatformID); fres != nil {
 						push(dlChanNative, t, fres)
 					}
 				}
@@ -899,7 +899,7 @@ func (i *Interceptor) collectDownloadAttemptsWith(ctx context.Context, t online.
 				res, err := i.lxProbe(ctx, t, tiers)
 				if err != nil {
 					if ctx.Err() == nil {
-						i.logf("[INTERCEPT] 洛雪取链失败（%s/%s）：%v", t.Platform, t.PlatformID, err)
+						i.logf("[INTERCEPT] 洛雪取链失败（%s）：%v", trackLabel(t.Title, t.Artist()), err)
 					}
 				} else {
 					push(dlChanLx, lxTrackOf(t, res.Tier), res)
@@ -980,26 +980,26 @@ func (i *Interceptor) downloadToLibrary(ctx context.Context, fake string, t onli
 	tiers := i.downloadTiers()
 	tries := i.collectDownloadAttempts(ctx, t, tiers)
 	if len(tries) == 0 {
-		i.logf("[INTERCEPT] 自动下载未取得可用直链 guid=%q", fake)
+		i.logf("[INTERCEPT] 自动下载未取得可用直链 %s guid=%q", trackLabel(t.Title, t.Artist()), fake)
 		return online.DownloadedItem{}, online.ErrNotPlayable
 	}
 
 	var lastErr error
 	for n, a := range tries {
-		i.logf("[INTERCEPT] 自动下载尝试 guid=%q 第 %d/%d 条 渠道=%q 音源=%q 曲目ID=%q 音质=%q",
-			fake, n+1, len(tries), a.Channel, a.Cand.Platform, a.Cand.PlatformID, a.Tier())
+		i.logf("[INTERCEPT] 自动下载尝试 %s guid=%q 第 %d/%d 条 渠道=%q 音源=%q 曲目ID=%q 音质=%q",
+			trackLabel(t.Title, t.Artist()), fake, n+1, len(tries), a.Channel, a.Cand.Platform, shortID(a.Cand.PlatformID), a.Tier())
 		item, err := i.postDownload(ctx, fake, t, a.Cand, a.Res.URL, a.Tier(), "")
 		if err != nil {
 			lastErr = err
 			if n+1 < len(tries) {
-				i.logf("[INTERCEPT] 自动下载尝试失败 guid=%q 第 %d/%d 条 渠道=%q 音源=%q，尝试下一条：%q",
-					fake, n+1, len(tries), a.Channel, a.Cand.Platform, autoDownloadErrorText(err))
+				i.logf("[INTERCEPT] 自动下载尝试失败 %s guid=%q 第 %d/%d 条 渠道=%q 音源=%q，尝试下一条：%q",
+					trackLabel(t.Title, t.Artist()), fake, n+1, len(tries), a.Channel, a.Cand.Platform, autoDownloadErrorText(err))
 			}
 			continue
 		}
 		if a.Channel != dlChanNative {
-			i.logf("[INTERCEPT] 取音走 %s 渠道：%s/%s → %s/%s（%s）",
-				a.Channel, t.Platform, t.PlatformID, a.Cand.Platform, a.Cand.PlatformID, a.Tier())
+			i.logf("[INTERCEPT] 取音走 %s 渠道：%s → %s/%s（%s）",
+				a.Channel, trackLabel(t.Title, t.Artist()), a.Cand.Platform, shortID(a.Cand.PlatformID), a.Tier())
 		}
 		return item, nil
 	}

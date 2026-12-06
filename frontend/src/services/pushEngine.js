@@ -328,11 +328,13 @@ async function enqueueSongs(items, platform, rowKey = '') {
  *   limit —— 这一批最多入队多少首（「每次下载数量」；0 = 不限）
  * @returns {Promise<{added:number, missed:number, already:number}|null>}
  */
-async function fillRow(row, { auto = false, limit = 0 } = {}) {
+async function fillRow(row, { auto = false, limit = 0, missing = null } = {}) {
   if (!row || fillingKey.value) return null
   const mon = auto ? autoDownloadMonitor(row) : row.monitors[0]
-  if (auto && !mon) return null
-  const task = auto ? null : row.tasks[0]
+  // 自动补下载通常由监控侧驱动（没有监控就没得补）；但「执行后补推送缺口」只依赖
+  // 推送任务的响应，这条订阅哪怕没开监控也应该能补。
+  if (auto && !mon && !Array.isArray(missing)) return null
+  const task = row.tasks[0] || null
 
   fillingKey.value = row.key
   fillProgress.value = ''
@@ -365,20 +367,26 @@ async function fillRow(row, { auto = false, limit = 0 } = {}) {
 
     if (producerStopped(row.key)) return { added, missed, already }
 
-    if (task && row.missingCount) {
-      const items = task.last_result?.missing || []
-      if (items.length) {
-        // 推送任务只说明「歌单在哪个账号上」，曲目自己的平台更准；两个都试
-        const r = await enqueueSongs(
-          items,
-          task.provider === 'qq' ? 'tx' : task.provider === 'netease' ? 'wy' : '',
-          row.key,
-        )
-        added += r.added
-        missed += r.missed
-        already += r.already
-        watching.push(...r.watching)
-      }
+    // 推送侧的缺口。`missing` 参数来自**本次手动执行的响应**（`runMissing`，只认当次，
+    // 不重放上一轮落库的 last_result —— 旧账在打开页面时被自动抓一遍就是「我没点它自己在下」）；
+    // 没传时退回任务上最近一次结果，供手动「补下载」使用。
+    const pushTask = task || row.tasks[0] || null
+    const pushSource = Array.isArray(missing)
+      ? missing
+      : !auto && pushTask && row.missingCount
+        ? (pushTask.last_result?.missing || [])
+        : []
+    if (pushSource.length) {
+      // 「每次下载数量」对推送侧同样生效：一批只补这么多，剩下的下一轮接着补
+      const items = limit > 0 ? pushSource.slice(0, limit) : pushSource
+      // 推送任务只说明「歌单在哪个账号上」，曲目自己的平台更准；两个都试
+      const r = await enqueueSongs(items, pushPlatformOf(pushTask), row.key)
+      added += r.added
+      missed += r.missed
+      already += r.already
+      watching.push(...r.watching)
+      // 这一批处理过的（含搜不到、本地已有）从本轮缺口里摘掉，别让下一批重复入队
+      if (Array.isArray(missing)) forgetRunMissing(row.key, items)
     }
 
     // 给这批任务打上「哪一行来的」标记，两个用途：
@@ -493,6 +501,47 @@ function trackKey(t) {
 }
 
 /**
+ * **本次「立即执行」响应**里推送侧还缺的歌（订阅行 key → 曲目数组）。
+ *
+ * 用户 2026-12-03：「我勾选了下载到本地了，为什么没有在执行后自动开始下载」
+ * —— 勾了「下载到本地曲库」再点执行，这一轮推送响应里 missing 的歌就该按
+ * 「每次下载数量」分批补下来，不需要他再去点一次「补下载」。
+ *
+ * ⚠️ 只放当次响应。上一轮落库的 `last_result.missing` **不进**这里：
+ * 打开页面就把历史缺口整批重下，就是用户 2026-09-22 反馈的「我没点它自己在排队」。
+ * 处理过一批就从这里摘掉（`forgetRunMissing`），失败/搜不到的也不留着自动重试。
+ */
+const runMissing = new Map()
+
+/** 把一批**已处理过**的曲目从本轮缺口里摘掉（按 trackKey 认，搜不到也算处理过） */
+function forgetRunMissing(rowKey, handled) {
+  const left = runMissing.get(rowKey)
+  if (!left || !left.length) return
+  const done = new Set((handled || []).map((t) => trackKey(t)))
+  const rest = left.filter((t) => !done.has(trackKey(t)))
+  if (rest.length) runMissing.set(rowKey, rest)
+  else runMissing.delete(rowKey)
+}
+
+/** 推送任务只存 provider（qq / netease），搜索要的是平台码（tx / wy） */
+function pushPlatformOf(task) {
+  const p = String(task?.provider || '').toLowerCase()
+  if (p === 'qq') return 'tx'
+  if (p === 'netease') return 'wy'
+  return ''
+}
+
+/**
+ * 「每次下载数量」：两侧共用订阅上那个设置（存在监控侧），缺省 30。
+ * 0/空 = 不限，但执行后的自动补必须有个上限 —— 一次几百首会把音源打爆。
+ */
+function roundBatchSize(row) {
+  const mon = autoDownloadMonitor(row) || row.monitors[0]
+  const n = Number(mon?.max_downloads) || 0
+  return n > 0 ? n : 30
+}
+
+/**
  * 给一个「每 3 秒看一眼」的定时器装停止开关。
  *
  * 2026-11-03「停止全部后下一首仍继续」的另一半：`watchFillCompletion` /
@@ -527,15 +576,16 @@ function clearFillTimers() {
  */
 async function autoFillPending(rowKey = '') {
   if (fillingKey.value || autoFilling.value) return
-  // 后端队列接管了订阅下载时，这里必须让开：后端监控调度发现新歌后会自己
-  // 入队（ClientID = mon:...，幂等）并等到成功才记 downloaded。前端再补一遍
-  // 会换一个 client_id 重复入队，同一首歌被下两次。
+  // 后端队列接管了订阅下载时，监控侧的「待下载」交给后端调度自己入队
+  // （ClientID = mon:...，幂等，成功后记 downloaded）；前端再补一遍会换一个
+  // client_id 重复入队，同一首歌被下两次。
   //
   // 只在**明确 true** 时让开：status 还没拉到（null）时保持旧行为，否则旧后端
   // 或瞬时报错会让订阅静默停掉。后端不 ready（没渠道）时 managed=false，
-  // 前端仍是唯一入口。用户 2026-10-24 的要求是「订阅更新不必开着网页」，
-  // 这条闸门就是它的开关。
-  if (backendDownload.subscriptionsManaged.value === true) return
+  // 前端仍是唯一入口。用户 2026-10-24 的要求是「订阅更新不必开着网页」。
+  // ⚠️ 这个判定现在挪进循环里、只挡**监控侧**那一半：推送缺口（runMissing）
+  // 是前端自己发起的执行才知道的，托管模式下也得补，不能被一起挡掉。
+  const backendManaged = backendDownload.subscriptionsManaged.value === true
   for (const row of subscriptions.value) {
     if (rowKey && row.key !== rowKey) continue
     // 被停止的行一律跳过 —— 服务端 enabled 也能拦住，但停止是**立即生效**的，
@@ -553,9 +603,10 @@ async function autoFillPending(rowKey = '') {
     // 「只接新轮次」：这一轮已经自动补过就不再碰（旧账请手点「补下载」）。
     // 见 `autoFilledRun` 的说明 —— 这条就是「不再自动抓历史遗留待下载」的闸门。
     if (autoFilledRun.get(row.key) === runKeyOf(row)) continue
-    if (!row.pendingCount) continue
+    const hasRunMissing = (runMissing.get(row.key) || []).length > 0
+    if (!row.pendingCount && !hasRunMissing) continue
     const mon = autoDownloadMonitor(row)
-    if (!mon) continue
+    if (!mon && !hasRunMissing) continue
 
     // 闸门 2：上一批还在队列里跑 → 让开
     const busy = downloadManager.tasks.value.some(
@@ -564,6 +615,19 @@ async function autoFillPending(rowKey = '') {
         (t.status === 'pending' || t.status === 'resolving' || t.status === 'downloading'),
     )
     if (busy) continue
+
+    // 本轮执行补下的第一批之外，剩下的缺口也按「每次下载数量」一批批接上 ——
+    // 这就是用户要的「执行后自动下载」，不必他守着点「补下载」。
+    if (hasRunMissing) {
+      const res = await fillRunMissing(row)
+      if (res && (res.added || res.missed)) return
+    }
+
+    // 后端队列接管了订阅下载时，监控侧的「待下载」由后端调度自己入队
+    // （ClientID = mon:…，幂等），前端再补一遍会换一个 client_id 下两遍。
+    // ⚠️ 但推送侧的缺口 `runMissing` 只有前端知道（推送响应是前端发起的），
+    // 这条闸门不能连它一起挡掉，否则「执行后自动下载」在托管模式下会一首都不补。
+    if (backendManaged) continue
 
     let tracks = []
     try {
@@ -728,6 +792,8 @@ async function autoPushRow(row) {
 
 /** 正在处理的行（`<rowKey>:<动作>`）：用来禁用按钮，防止连点建出重复任务 */
 const busyKey = ref('')
+/** 正在「停止本轮」的行：按钮自锁，防连点发出两次停止请求 */
+const stoppingRoundKey = ref('')
 
 /**
  * 切换一个能力位。
@@ -802,6 +868,67 @@ async function stopPushOnly(row) {
 }
 
 /**
+ * 只停「这一轮」：中止正在入队/已经排队的本行下载，订阅本身保持启用。
+ *
+ * 用户 2026-12-03 的原话：「开始执行后无法停止吗」——他要的不是关掉订阅，
+ * 而是「这一轮别下了」。所以这里做三件事，都不碰 `enabled`：
+ *  1. `stoppedKeys` 止血：`enqueueSongs` 每首搜索完、提交前都会看它，
+ *     正在逐首搜索的那一批会立刻停手（否则点了停止队列还在涨）；
+ *  2. 后端 `/monitors/{id}/stop`：让还在跑的监控轮不再处理剩余曲目
+ *     （已提交到下载队列的任务后端也停不了，如实写在提示里）；
+ *  3. `downloadManager.stopByRow`：把这行排队/下载中的任务停掉。
+ */
+async function stopRowRun(row) {
+  if (!row || stoppingRoundKey.value) return false
+  stoppingRoundKey.value = row.key
+  // 先止血再发请求：请求往返期间还在搜索的那一批才不会继续入队
+  stoppedKeys.add(row.key)
+  runMissing.delete(row.key)
+  try {
+    const jobs = row.monitors.map((m) => MonitorAPI.stop(m.id).catch(() => null))
+    const res = await Promise.allSettled(jobs)
+    const roundStopped = res.some(
+      (r) => r.status === 'fulfilled' && Number(r.value?.code) === 200,
+    )
+    // 先数一遍再停：stopByRow 的返回值是后端回执，不一定给个数
+    const queued = downloadManager.tasks.value.filter(
+      (t) => t.autoRowKey === row.key && ['pending', 'downloading', 'paused'].includes(t.status),
+    ).length
+    if (queued) await downloadManager.stopByRow(row.key).catch(() => 0)
+    logInfo('停止本轮', `${row.name || row.key}：轮次${roundStopped ? '已请求停止' : '已结束'}，队列停 ${queued} 个`)
+    notify(
+      roundStopped || queued
+        ? '已停止本轮下载（订阅仍然保留，下一轮照常）'
+        : '这一轮已经结束了，没有可停的任务（订阅仍然保留）',
+    )
+    await Promise.all([loadMonitors(), loadPushTasks()])
+    return true
+  } catch (e) {
+    notify(failText('停止本轮', e), true)
+    return false
+  } finally {
+    stoppingRoundKey.value = ''
+  }
+}
+
+/**
+ * 这一行现在有没有「正在这一轮里」的活：决定「停止本轮」按钮是否可点。
+ * 轮次跑完、队列空了就置灰，免得用户点了得到一句「已经结束了」。
+ */
+function isRoundActive(row) {
+  if (!row) return false
+  if (busyKey.value === `${row.key}:run`) return true
+  if (fillingKey.value === row.key || autoFilling.value === row.key) return true
+  if (row.monitors.some((m) => runningIds.value.includes(m.id))) return true
+  if ((runMissing.get(row.key) || []).length) return true
+  return downloadManager.tasks.value.some(
+    (t) =>
+      t.autoRowKey === row.key &&
+      (t.status === 'pending' || t.status === 'resolving' || t.status === 'downloading'),
+  )
+}
+
+/**
  * 立即执行：把**已勾选**的能力位各触发一次（下载侧发现 / 飞牛侧推送）
  *
  * 返回 `{ ok, error }`：单条按钮不看返回值，但「全部执行」（PushManager 里的批量入口）
@@ -813,9 +940,12 @@ async function runRow(row) {
   // 手动「立即执行」是一类关键操作：先记触发，成败由后续补下载/推送各自记录
   logInfo('推送触发', `手动执行：${row.name || '未命名订阅'}`)
   if (busyKey.value) return { ok: false, error: '这条订阅正在执行别的动作，已跳过' }
+  // 上一轮点过「停止本轮」留下的止血标记在这里清掉：新一轮是用户的明确动作，
+  // 该重新允许入队，否则停过一次之后这条订阅就再也不自动补了。
+  stoppedKeys.delete(row.key)
   const jobs = []
-  if (row.download) for (const m of row.monitors) jobs.push(MonitorAPI.run(m.id))
-  if (row.fnos) for (const t of row.tasks) jobs.push(PushAPI.run(t.id))
+  if (row.download) for (const m of row.monitors) jobs.push({ kind: 'monitor', p: MonitorAPI.run(m.id) })
+  if (row.fnos) for (const t of row.tasks) jobs.push({ kind: 'push', p: PushAPI.run(t.id) })
   if (!jobs.length) {
     notify('这个订阅没有开启任何能力位', true)
     return { ok: false, error: '没有开启任何能力位' }
@@ -824,11 +954,18 @@ async function runRow(row) {
   busyKey.value = `${row.key}:run`
   try {
     // 等这一行的所有请求落定，单个失败不让仍在执行的请求与下一行重叠。
-    const responses = await Promise.allSettled(jobs)
-    for (const response of responses) {
+    const responses = await Promise.allSettled(jobs.map((j) => j.p))
+    const missing = []
+    for (let i = 0; i < responses.length; i++) {
+      const response = responses[i]
       if (response.status === 'rejected') throw response.reason
       const error = apiError(response.value)
       if (error) throw new Error(error)
+      // 推送响应里的 missing 就是「这一轮唱完还缺的歌」，收下来给下面补下载用
+      if (jobs[i].kind === 'push') {
+        const list = response.value?.data?.missing
+        if (Array.isArray(list)) missing.push(...list)
+      }
     }
 
     // 勾了「下载到本地曲库」= 用户已经说过「这歌我要下」。
@@ -843,8 +980,15 @@ async function runRow(row) {
       await loadMonitors()
       loadPushTasks()
       loadPushRuns()
-      // 监控轮异步发现新歌。仅补当前显式开启下载的订阅，其余由各自的调度轮处理。
-      if (downloading) await autoFillPending(row.key)
+      if (!downloading) return
+      // ① 先补**本次响应**里推送侧还缺的歌（按「每次下载数量」限一批，剩下的
+      //    由轮询里的 autoFillPending 接着补；不勾「下载到本地」就只登记不下）
+      if (missing.length) {
+        runMissing.set(row.key, missing)
+        await fillRunMissing(row)
+      }
+      // ② 监控轮异步发现新歌，仍走原来的自动补下载
+      await autoFillPending(row.key)
     }, 5000)
     return { ok: true }
   } catch (e) {
@@ -853,6 +997,26 @@ async function runRow(row) {
     return { ok: false, error: msg }
   } finally {
     busyKey.value = ''
+  }
+}
+
+/**
+ * 执行后自动补一批「本轮推送响应里还缺的歌」。
+ *
+ * 和监控侧 pending 的区别：这份清单只属于**这一次执行**，处理一批就摘掉一批
+ * （fillRow 里的 `forgetRunMissing`），失败/搜不到的也不自动重试 —— 它们仍然是
+ * 卡片上的「待下载」，用户可以点一下手动补。
+ */
+async function fillRunMissing(row) {
+  const left = runMissing.get(row.key) || []
+  if (!left.length || !row.download) return null
+  if (producerStopped(row.key)) return null
+  if (fillingKey.value || autoFilling.value) return null
+  autoFilling.value = row.key
+  try {
+    return await fillRow(row, { auto: true, limit: roundBatchSize(row), missing: left.slice() })
+  } finally {
+    autoFilling.value = ''
   }
 }
 
@@ -1039,7 +1203,9 @@ export const pushEngine = {
   monitors, runningIds, monitorStats, pushTasks, fnosConnected, apiSourceCount,
   subscriptions, pendingBaseline, pushTotalCount, pushRuns,
   // fill 状态
-  fillingKey, fillProgress, autoFilling, busyKey,
+  fillingKey, fillProgress, autoFilling, busyKey, stoppingRoundKey,
+  // 停止本轮（不关订阅）
+  stopRowRun, isRoundActive,
   // 加载
   loadMonitors, loadPushTasks, loadFnosStatus, loadApiSourceCount, loadPushRuns, reloadAll,
   // fill

@@ -462,8 +462,8 @@ func (i *Interceptor) resolveForDownload(ctx context.Context, t online.Track) (*
 	if len(tries) > 0 {
 		best := tries[0]
 		if best.Channel != dlChanNative {
-			i.logf("[INTERCEPT] 取音走 %s 渠道：%s/%s → %s/%s（%s）",
-				best.Channel, t.Platform, t.PlatformID, best.Cand.Platform, best.Cand.PlatformID, best.Tier())
+			i.logf("[INTERCEPT] 取音走 %s 渠道：%s → %s/%s（%s）",
+				best.Channel, trackLabel(t.Title, t.Artist()), best.Cand.Platform, shortID(best.Cand.PlatformID), best.Tier())
 		}
 		return best.Res, best.Cand, nil
 	}

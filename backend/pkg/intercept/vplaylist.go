@@ -81,6 +81,12 @@ var vDailyKeywords = []string{
 type vEntry struct {
 	pl vPlaylist
 	ts time.Time
+	// ttl 是这一格的**有效期覆盖**（0 = 按默认口径算）。
+	//
+	// 为什么需要它：「整批榜都拉失败」时不能把用户锁死 5 分钟（见 vchart.go 的
+	// noteChartRoundOutcome），但也不能完全不作废 —— 否则每次列歌单页都重打一遍
+	// 上游。折中办法是给这批空格改一个短 TTL（vChartRetryTTL）。
+	ttl time.Duration
 }
 
 // vPlaylist 是一个虚拟歌单：元数据 + 曲目。
@@ -520,9 +526,20 @@ func (i *Interceptor) nmPlaylist(ctx context.Context, id string, now time.Time) 
 // 第二个返回值表示「这个 guid 是不是虚拟歌单」—— 调用方据此决定是短路自己应答，
 // 还是照常把请求转发给官方。**非虚拟 guid 会立刻返回 false**，不做任何网络动作。
 func (i *Interceptor) vPlaylistFor(guid string, r *http.Request) (vPlaylist, bool) {
+	pl, ok, _ := i.vPlaylistForErr(guid, r)
+	return pl, ok
+}
+
+// vPlaylistForErr 是 vPlaylistFor 的带错版本：第三个返回值是「取数为什么没成」。
+//
+// 为什么需要它：歌单列表那一路（chartCards）要分清「这一榜是**真的空**」、
+// 「上游挂了」和「请求被掐断了」—— 前两种进负缓存没问题，第三种**绝不能进缓存**
+// （否则用户随手关一下页面，整批榜单就在飞牛音乐里消失 5 分钟，
+// 而且「取消注入 → 重新注入」也救不回来。见 vchart.go 的 isRequestGone）。
+func (i *Interceptor) vPlaylistForErr(guid string, r *http.Request) (vPlaylist, bool, error) {
 	guid = strings.TrimSpace(guid)
 	if !isVirtualPlaylistGUID(guid) {
-		return vPlaylist{}, false
+		return vPlaylist{}, false, nil
 	}
 
 	// 榜单的缓存键带上「当前显示首数」：用户把某个榜从 100 改成 30，改完
@@ -538,19 +555,27 @@ func (i *Interceptor) vPlaylistFor(guid string, r *http.Request) (vPlaylist, boo
 	if e, ok := i.vCache[cacheKey]; ok {
 		// 空结果（拉取失败 / 整榜都不可播）只留 vChartNegTTL：一次上游抖动
 		// 不该让榜单消失半小时，但也不能放成「每次请求都重新打上游」。
-		ttl := vCacheTTL
-		if len(e.pl.Tracks) == 0 {
-			ttl = vChartNegTTL
+		// ttl 字段是「整批失败」时给的短 TTL 覆盖（见 vEntry 的注释）。
+		ttl := e.ttl
+		if ttl <= 0 {
+			ttl = vCacheTTL
+			if len(e.pl.Tracks) == 0 {
+				ttl = vChartNegTTL
+			}
 		}
 		if time.Since(e.ts) < ttl {
 			i.vMu.Unlock()
-			return e.pl, true
+			return e.pl, true, nil
 		}
 	}
 	i.vMu.Unlock()
 
 	now := time.Now()
 	var pl vPlaylist
+	var fetchErr error
+	// cacheable=false 的意思是「这一轮的结果不算数，别进缓存」。
+	// 目前只有一种情况：请求被掐断（客户端关页面 / 切走）。
+	cacheable := true
 	switch {
 	case strings.HasPrefix(guid, vDailyPrefix):
 		pl = i.dailyPlaylist(r.Context(), r, now)
@@ -559,9 +584,15 @@ func (i *Interceptor) vPlaylistFor(guid string, r *http.Request) (vPlaylist, boo
 	case strings.HasPrefix(guid, vChartPrefix):
 		ref, ok := parseVChartRef(strings.TrimPrefix(guid, vChartPrefix))
 		if !ok {
-			return vPlaylist{}, false
+			return vPlaylist{}, false, nil
 		}
-		pl = i.chartPlaylist(r.Context(), ref)
+		pl, fetchErr = i.chartPlaylistCached(cacheKey, ref, r.Context())
+		if fetchErr != nil {
+			if isRequestGone(fetchErr) {
+				cacheable = false
+			}
+			pl = vPlaylist{}
+		}
 	default:
 		pl = i.nmPlaylist(r.Context(), strings.TrimPrefix(guid, vNMPrefix), now)
 	}
@@ -573,15 +604,17 @@ func (i *Interceptor) vPlaylistFor(guid string, r *http.Request) (vPlaylist, boo
 	pl.GUID = guid
 	pl.CoverID = i.vPickCover(pl.Tracks, guid)
 
-	i.vMu.Lock()
-	if len(i.vCache) > 32 {
-		i.vCache = make(map[string]vEntry, 8)
-	}
-	i.vCache[cacheKey] = vEntry{pl: pl, ts: now}
-	i.vMu.Unlock()
+	if cacheable {
+		i.vMu.Lock()
+		if len(i.vCache) > 32 {
+			i.vCache = make(map[string]vEntry, 8)
+		}
+		i.vCache[cacheKey] = vEntry{pl: pl, ts: now}
+		i.vMu.Unlock()
 
-	i.logf("[INTERCEPT] 虚拟歌单 %s → %d 首（%s）", pl.Name, len(pl.Tracks), pl.GUID)
-	return pl, true
+		i.logf("[INTERCEPT] 虚拟歌单 %s → %d 首（%s）", pl.Name, len(pl.Tracks), pl.GUID)
+	}
+	return pl, true, fetchErr
 }
 
 // vPickCover 选歌单封面用的 coverId。

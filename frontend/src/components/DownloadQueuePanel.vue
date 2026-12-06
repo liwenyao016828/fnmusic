@@ -427,6 +427,16 @@
           <SelectField
             v-if="task.status === 'failed'"
             compact
+            class="w-[112px]"
+            :model-value="task.pinScript || ''"
+            :options="sourceOptions"
+            hint="只用这个音源重试；取不到会明确报错，不偷偷换别的源"
+            @click.stop
+            @update:model-value="v => onTaskScriptPick(task, v)"
+          />
+          <SelectField
+            v-if="task.status === 'failed'"
+            compact
             class="w-[104px]"
             :model-value="task.quality"
             :options="downloadManager.QUALITY_OPTIONS"
@@ -673,6 +683,7 @@ import { loadPref, savePref } from '../services/prefs'
 import { displayPage, normalizePageSize, clampPage } from '../services/displayPaging'
 import ListPager from './ListPager.vue'
 import { ok as notifyOk, warn as notifyWarn } from '../services/feedback'
+import { SourcesAPI } from '../api/client'
 import {
   X, RotateCw, Trash2, Check, Folder,
   AlertCircle, Loader2, Music2, Clock, Pause, PlayCircle, Square,
@@ -814,6 +825,7 @@ const backendNotice = computed(() => {
 onMounted(() => sourceCooling.start())
 onUnmounted(() => sourceCooling.stop())
 onMounted(() => backendDownload.start())
+onMounted(() => loadSourceOptions())
 onUnmounted(() => backendDownload.stop())
 
 /**
@@ -944,6 +956,36 @@ async function onQueueMenu(key) {
   } catch (e) {
     notifyWarn(`操作失败：${e?.userMessage || e?.message || '后台没有响应'}`)
   }
+}
+
+/**
+ * 失败任务的「指定音源」下拉：只列**已启用**的洛雪脚本。
+ * value 用后端给的 script_file（宿主实际文件名，同名源带 id 尾号），
+ * label 用音源名字 —— 用户看到的是名字，后端 pin_script 收的是文件名。
+ */
+const sourceOptions = ref([{ value: '', label: '自动（全部音源）' }])
+async function loadSourceOptions() {
+  try {
+    const res = await SourcesAPI.list()
+    const all = res?.sources || res?.data?.sources || []
+    const ids = res?.active_source_ids || res?.data?.active_source_ids || []
+    const byId = new Map(all.map(s => [s.id, s]))
+    const opts = [{ value: '', label: '自动（全部音源）' }]
+    for (const id of ids) {
+      const s = byId.get(id)
+      if (!s?.script_file) continue
+      opts.push({ value: s.script_file, label: s.name || s.script_file })
+    }
+    sourceOptions.value = opts
+  } catch (e) {
+    // 音源列表读不到时保留「自动」一项，不挡住失败任务本身的显示。
+    sourceOptions.value = [{ value: '', label: '自动（全部音源）' }]
+  }
+}
+
+/** 为单个失败任务指定「只走这个音源」并立即重试；空串 = 回到自动。 */
+function onTaskScriptPick(task, script) {
+  downloadManager.setTaskScript(task.id, script || '')
 }
 
 /** 为单个失败任务指定音质并立即重试（SelectField 直接给出值，不再是 DOM event） */

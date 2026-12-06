@@ -108,7 +108,7 @@
         :summary="channelsSummary"
         :icon="Route"
         title="取音渠道"
-        hint="同档位不换源：三条渠道拿到的实际音质相同时，用原生那条（更稳、封面标签更全）。这里的顺序决定的是『谁先去拿到更高音质』，不是『一定要用第三方链接』。洛雪一次探测可能要几十秒，慢是正常的。"
+        hint="同档位不换源：三条渠道拿到的实际音质相同时，用原生那条（更稳、封面标签更全）。这里的顺序决定的是『谁先去拿到更高音质』，不是『一定要用第三方链接』。洛雪一次探测可能要几十秒，慢是正常的。勾选超过 8 个时，洛雪按实测成功率自动挑前 8 个问（可在配置里改 lx_scripts_limit / 关掉 lx_scripts_auto）。"
       >
         <div class="overflow-hidden rounded-[var(--ys-radius-control)] border border-[var(--ys-border)] bg-white">
           <TransitionGroup tag="div" name="chan">
@@ -1576,6 +1576,9 @@ async function load() {
       channels.value = Array.isArray(cfg.auto_download_channels) && cfg.auto_download_channels.length
         ? [...cfg.auto_download_channels]
         : [...DEFAULT_AUTO_DOWNLOAD_CHANNELS]
+      // 洛雪脚本自动挑选：缺省开（nil = 开，与后端 LxScriptsAutoOn 同口径）
+      lxAuto.value = cfg.lx_scripts_auto !== false
+      lxLimit.value = Number(cfg.lx_scripts_limit) > 0 ? Number(cfg.lx_scripts_limit) : 8
     }
   } catch (e) {
     flash(fail('读取设置', e), true)
@@ -1606,6 +1609,14 @@ async function load() {
   } catch (_) {
     // 音源列表读不到不该挡住整页设置：显示「未选择」比整页报错有用
     lxScripts.value = []
+  }
+  try {
+    // 脚本成功率（只读）：读不到就当没样本，tooltip 里会说明，不影响设置页
+    const res = await SourcesAPI.lxScripts()
+    const data = res?.data || res || {}
+    lxRates.value = Array.isArray(data.items) ? data.items : []
+  } catch (_) {
+    lxRates.value = []
   }
   try {
     const res = await AppAPI.getVersion()
@@ -1686,15 +1697,38 @@ const channels = ref([...DEFAULT_AUTO_DOWNLOAD_CHANNELS])
 // 而这里决定「洛雪这条渠道内部问哪几个脚本、按什么顺序」。用户改完音源页的勾选，
 // 回到这里应当立刻看到「轮询」，而不是等重启（后端每次取链都现取名单，同一个口径）。
 const lxScripts = ref([])
+// 洛雪脚本「按成功率自动挑前 N 个」的状态（2026-12-01 用户要求）。
+//
+// 后端每次取链都现读配置与记账表（见 pkg/intercept/lxscriptstats.go），
+// 这里只负责把「当前会怎么挑」说清楚 —— 不然用户勾了 12 个只看到「轮询 12 个」，
+// 而实际只问了 8 个，就成了看不懂的现象。
+const lxAuto = ref(true)
+const lxLimit = ref(8)
+const lxRates = ref([])
 const lxSourceLabel = computed(() => {
   const n = lxScripts.value.length
   if (n === 0) return '未选择'
+  if (lxAuto.value && n > lxLimit.value) return `自动 · 前 ${lxLimit.value} 个`
   if (n === 1) return lxScripts.value[1 - 1]
   return `轮询 ${n} 个`
 })
-const lxSourceTitle = computed(() => (lxScripts.value.length
-  ? `洛雪按这个顺序挨个问、取实际档位最高的一条：${lxScripts.value.join(' → ')}`
-  : '还没选洛雪音源：先去「音源」页勾选'))
+// 实测成功率最高的一两个脚本：让「自动挑」这件事有据可看。
+const lxRateText = computed(() => {
+  if (!lxAuto.value) return ''
+  const top = lxRates.value
+    .filter((r) => Number(r?.asked) > 0)
+    .slice(0, 3)
+    .map((r) => `${shortLxName(String(r.script || ''))} ${r.rate}%`)
+  if (!top.length) return '还没攒够样本（新脚本从 50% 起算）'
+  return `实测成功率：${top.join(' · ')}`
+})
+const lxSourceTitle = computed(() => {
+  if (!lxScripts.value.length) return '还没选洛雪音源：先去「音源」页勾选'
+  const base = `洛雪按这个顺序挨个问、取实际档位最高的一条：${lxScripts.value.join(' → ')}`
+  if (!lxAuto.value) return base
+  if (lxScripts.value.length <= lxLimit.value) return `${base}\n（自动挑选已开，但勾选数没超过上限，全部都会问）\n${lxRateText.value}`
+  return `${base}\n勾了 ${lxScripts.value.length} 个，超过上限 ${lxLimit.value} 个：按成功率自动挑前 ${lxLimit.value} 个问（名单外还有没试过的脚本时会留一个探索位）\n${lxRateText.value}`
+})
 const channelsSummary = computed(() =>
   channels.value.map((id) => {
     const short = CHANNEL_META[id]?.short || id

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -94,6 +95,9 @@ type fixtureStreamInfo struct {
 	sampleRate int
 	channels   int
 	bps        int
+	// totalSamples 是 STREAMINFO 里声明的总采样数；0 = 用夹具默认的 16
+	// （正好等于 fixtureFrame 的块长）。
+	totalSamples uint64
 }
 
 func (s fixtureStreamInfo) bytes() []byte {
@@ -102,7 +106,11 @@ func (s fixtureStreamInfo) bytes() []byte {
 	data[0], data[1] = 0x00, 0x10
 	data[2], data[3] = 0x00, 0x10
 	// bytes 10..17：采样率 20 位 | 声道数-1 3 位 | 位宽-1 5 位 | 总采样数 36 位
-	v := uint64(s.sampleRate)<<44 | uint64(s.channels-1)<<41 | uint64(s.bps-1)<<36 | 16
+	total := s.totalSamples
+	if total == 0 {
+		total = 16
+	}
+	v := uint64(s.sampleRate)<<44 | uint64(s.channels-1)<<41 | uint64(s.bps-1)<<36 | total
 	for i := 0; i < 8; i++ {
 		data[10+i] = byte(v >> (56 - 8*i))
 	}
@@ -335,6 +343,68 @@ func TestCorruptFrameStructureIsCaught(t *testing.T) {
 	data[frameStart] = 0x00 // 同步码第一个字节
 	if err := ValidateFile(writeTemp(t, data)); !errors.Is(err, ErrFrameCorrupt) {
 		t.Fatalf("同步码丢失却没报 ErrFrameCorrupt：%v", err)
+	}
+}
+
+// TestCorruptFrameErrorCarriesPosition 报错必须带「第几帧 / 偏移 / 之后还剩多少」。
+//
+// 2026-12-02 海芋恋那条 kw 无损只报了「同步码丢失（0x3C00）」，既不知道坏在
+// 第几帧，也不知道后面还剩多少字节，于是没法判断「尾部补齐位误判」还是
+// 「正文中间断了」。这两个数字是唯一的判据，必须留在错误里。
+func TestCorruptFrameErrorCarriesPosition(t *testing.T) {
+	data := fixtureFile(defaultFrames()...)
+	frameStart := 4 + 4 + 34
+	data[frameStart] = 0x00
+	err := ValidateFile(writeTemp(t, data))
+	if err == nil {
+		t.Fatal("应报错")
+	}
+	msg := err.Error()
+	for _, want := range []string{"偏移", "之后还剩", "第 1 帧"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("错误信息缺少 %q：%s", want, msg)
+		}
+	}
+}
+
+// TestTrailingAttachmentAfterFullStreamIsClean 整首采样已经走满之后多挂几个字节
+// 的附加数据，必须仍然算好文件。
+//
+// 2026-12-03 的真实情况：QQ 音乐经洛雪拿到的无损，每个文件末尾都恰好多 14
+// 个字节，逐帧 CRC-16 全过，旧判据（只剩不到 6 字节才算补齐位）把它整首判成
+// 「同步码丢失」，于是无损被丢掉、还要降档重下。
+func TestTrailingAttachmentAfterFullStreamIsClean(t *testing.T) {
+	si := fixtureStreamInfo{sampleRate: 44100, channels: 1, bps: 16, totalSamples: 16}
+	block := si.bytes()
+	base := []byte{'f', 'L', 'a', 'C'}
+	base = append(base, 0x80, 0x00, 0x00, byte(len(block)))
+	base = append(base, block...)
+	base = append(base, fixtureFrame(si, 0xFF, 0xFF, 0xFF)...)
+
+	for _, n := range []int{1, 3, 14, 17, 300} {
+		pad := bytes.Repeat([]byte{0x21}, n)
+		if err := ValidateFile(writeTemp(t, append(append([]byte{}, base...), pad...))); err != nil {
+			t.Fatalf("整首之后多挂 %d 字节附加数据被判坏：%v", n, err)
+		}
+	}
+}
+
+// TestTruncatedAtFrameBoundaryIsCaught 帧本身完整、但整首的采样数不够
+// （末尾整整一帧没下下来），必须算坏流 —— 只看「这一帧走完没」看不出来。
+func TestTruncatedAtFrameBoundaryIsCaught(t *testing.T) {
+	si := fixtureStreamInfo{sampleRate: 44100, channels: 1, bps: 16, totalSamples: 32}
+	block := si.bytes()
+	data := []byte{'f', 'L', 'a', 'C'}
+	data = append(data, 0x80, 0x00, 0x00, byte(len(block)))
+	data = append(data, block...)
+	data = append(data, fixtureFrame(si, 0xFF, 0xFF, 0xFF)...) // 只给了 16 个采样
+
+	err := ValidateFile(writeTemp(t, data))
+	if !errors.Is(err, ErrFrameCorrupt) {
+		t.Fatalf("整首采样不够却没报 ErrFrameCorrupt：%v", err)
+	}
+	if !strings.Contains(err.Error(), "提前结束") {
+		t.Fatalf("错误信息应说明提前结束：%v", err)
 	}
 }
 

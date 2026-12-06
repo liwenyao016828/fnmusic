@@ -82,6 +82,11 @@ var routeTable = []routeSpec{
 	{Path: "/api/sources", Handler: func(s *Server) http.HandlerFunc { return s.sourcesMgr.HandleListSources }},
 	{Path: "/api/sources/script", Handler: func(s *Server) http.HandlerFunc { return s.sourcesMgr.HandleGetScript }},
 	{Path: "/api/sources/active", Handler: func(s *Server) http.HandlerFunc { return s.sourcesMgr.HandleSetActive }},
+	// 整批写启用池（顺序即优先级）：每日重排与前端「一键套用今日前五」用
+	{Path: "/api/sources/pool", Handler: func(s *Server) http.HandlerFunc { return s.sourcesMgr.HandleSetPool }},
+	// 每日测速结算：浏览器上报成绩 → 服务端按天记账 → 每日重排读它
+	{Path: "/api/sources/probe/report", Handler: func(s *Server) http.HandlerFunc { return s.sourcesMgr.HandleProbeReport }},
+	{Path: "/api/sources/probe/stats", Handler: func(s *Server) http.HandlerFunc { return s.sourcesMgr.HandleProbeStats }},
 	{Path: "/api/sources/custom", Handler: func(s *Server) http.HandlerFunc { return s.sourcesMgr.HandleAddCustom }},
 	{Path: "/api/sources/upload", Handler: func(s *Server) http.HandlerFunc { return s.sourcesMgr.HandleAddCustom }},
 	{Path: "/api/sources/import_url", Handler: func(s *Server) http.HandlerFunc { return s.sourcesMgr.HandleImportURL }},
@@ -104,6 +109,8 @@ var routeTable = []routeSpec{
 	{Path: "/api/lx/host", Handler: func(s *Server) http.HandlerFunc { return s.handleLxHost }},
 	// 洛雪取音的按源冷却：哪个源被限流、还剩多久、最后一次失败原因（只读）。
 	{Path: "/api/lx/cool", Handler: func(s *Server) http.HandlerFunc { return s.handleLxCool }},
+	// 洛雪音源脚本的成功率：每个脚本被问了几轮、交回几次（只读）。
+	{Path: "/api/lx/scripts", Handler: func(s *Server) http.HandlerFunc { return s.handleLxScripts }},
 
 	// 2.5 Charts & Playlists
 	{Path: "/api/charts/toplists", Handler: func(s *Server) http.HandlerFunc { return s.chartMgr.HandleToplists }},
@@ -387,6 +394,7 @@ var routeCatalogAliases = map[string][]string{
 	"/api/monitors/": {
 		"/api/monitors/{id}",
 		"/api/monitors/{id}/run",
+		"/api/monitors/{id}/stop",
 		"/api/monitors/{id}/discover",
 	},
 	// 前缀挂载：/api/sources/{id} 与 /api/sources/{id}/script 的路径写法

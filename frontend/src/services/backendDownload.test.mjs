@@ -34,6 +34,7 @@ test('normalizeQueue：状态/统计/逐条字段都归一，paused/stopped 不�
   assert.equal(out.items[0].status, 'paused')
   assert.equal(out.items[0].clientId, 'ui-1')
   assert.equal(out.items[0].actualQuality, 'flac')
+  assert.equal(out.items[0].pinScript, '')
   assert.equal(out.stats.paused, 1)
   assert.equal(out.stats.stopped, 1)
   assert.equal(out.stats.total, 3)
@@ -138,6 +139,13 @@ test('refreshStatus：ready=true 且声明订阅托管时如实暴露给 PushMan
   } finally {
     restore()
   }
+})
+
+test('normalizeQueue：pin_script 归一成 pinScript（失败任务「只走这个音源」要回显）', () => {
+  const out = normalizeQueue({
+    items: [{ id: 'bd-p', client_id: 'ui-p', name: '海芋恋', status: 'failed', pin_script: '星海音乐源.js' }],
+  })
+  assert.equal(out.items[0].pinScript, '星海音乐源.js')
 })
 
 test('submitItems：提交失败时抛人话错误，且不修改已加载的队列（任务不会因此消失）', async () => {

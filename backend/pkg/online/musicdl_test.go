@@ -553,3 +553,27 @@ func TestMusicDLSourcesFailsWhenSidecarDown(t *testing.T) {
 		t.Fatal("sidecar 连不上时检测也该报错")
 	}
 }
+
+// TestSearchCanceledByCallerDoesNotFailSource 盯的是 2026-12-02 真机上那一片
+// 「16 个源全部在冷却期，本次不再问」：
+//
+// 用户切歌 / 网页关掉会让上层 ctx 被取消，我们的请求随之中断。以前这种中断
+// 一律记成「源失败」，于是几秒内十几个源全进冷却（2→4→8→15 分钟），
+// 整条 dl 渠道静默失效。取消是**我们**不等了，不是源坏了。
+func TestSearchCanceledByCallerDoesNotFailSource(t *testing.T) {
+	m := fakeSidecar(t, func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(500 * time.Millisecond)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "items": []any{}, "errors": map[string]any{}})
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		cancel()
+	}()
+	if _, err := m.Search(ctx, "海屿你", []string{"kw"}, 1); err == nil {
+		t.Fatal("被取消的搜索应把 ctx 的错误交回，不该伪装成成功")
+	}
+	if got := m.SourceCooldownRemaining("kw"); got != 0 {
+		t.Fatalf("调用方取消不该把源拉黑，却进了 %v 冷却", got)
+	}
+}

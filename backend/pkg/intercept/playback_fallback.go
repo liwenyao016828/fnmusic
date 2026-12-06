@@ -119,6 +119,14 @@ func (i *Interceptor) resolvePlaybackFallback(ctx context.Context, t online.Trac
 // ⚠️ 宁可拿到次优档也要先出声（用户 2026-11-30 定的口径）：返回的列表已经按音质
 // 排过序，但排序的只是「这段时间内回来的那几条」，不是全池。
 func (i *Interceptor) rankedSourcesFast(ctx context.Context, title, artist string, wantSec int) []online.Track {
+	return i.rankedSourcesWindow(ctx, title, artist, wantSec, fbFastGrace)
+}
+
+// rankedSourcesWindow 是快腿的通用形态。graceWin > 0 = 第一个命中后再等 graceWin 就返回
+// （播放要抢时间）；graceWin <= 0 = 等所有源回来（列表要给人挑，少一条就少一个选择）。
+//
+// 两种情况都受同一套约束：每源 1 条、单源预算 fbSourceBudget、ctx 到点把已拿到的交出去。
+func (i *Interceptor) rankedSourcesWindow(ctx context.Context, title, artist string, wantSec int, graceWin time.Duration) []online.Track {
 	plats := i.searchPlatforms()
 	keyword := strings.TrimSpace(title + " " + artist)
 	lxOn := i.lxSearch != nil
@@ -163,8 +171,8 @@ func (i *Interceptor) rankedSourcesFast(ctx context.Context, title, artist strin
 					matched = append(matched, s)
 				}
 			}
-			if len(matched) > 0 && graceC == nil {
-				grace.Reset(fbFastGrace)
+			if len(matched) > 0 && graceC == nil && graceWin > 0 {
+				grace.Reset(graceWin)
 				graceC = grace.C
 			}
 		case <-graceC:
@@ -240,6 +248,22 @@ func (i *Interceptor) playbackFallbacks(ctx context.Context, t online.Track) []o
 		i.fbStore(key, out)
 	}
 	return out
+}
+
+// SameRecordingCandidates 是「同名同版」候选：洛雪 + 外挂池里按歌名、歌手、时长匹配到的
+// 同一份录音。
+//
+// 与播放兜底共用同一份检索，但用途不同，所以走 graceWin = 0（等所有源回来）：这份列表是
+// 给人挑的，慢源晚到一条就少一个选择；播放那边反过来要抢时间。
+//
+// **它不做原唱核验**：洛雪 / musicdl 的响应里没有 originCoverType 这类字段，核验不了。
+// 所以它只回答「哪里能拿到这份录音」，不回答「这是不是原唱发行版」—— Live 替换的界面
+// 必须把这两件事分开写清楚（见 pkg/api/live.go 的 liveCandidate.Verified）。
+func (i *Interceptor) SameRecordingCandidates(ctx context.Context, title, artist string, wantSec int) []online.Track {
+	if strings.TrimSpace(title) == "" {
+		return nil
+	}
+	return i.rankedSourcesWindow(ctx, title, artist, wantSec, 0)
 }
 
 // fbLookup 读缓存。第二个返回值 = 命中（空列表也算命中 = 「确认找不到」）。

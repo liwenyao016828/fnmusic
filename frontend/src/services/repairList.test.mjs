@@ -257,3 +257,17 @@ test('candidateRows：不传 keyword 时退回老口径（音质 → 时长）',
   assert.deepEqual(rows.map((r) => r.platformId), ['b', 'a'])
   assert.equal(rows[0].version, '')
 })
+test('candidateRows：透出服务端的核对结论，缺省算已核验', () => {
+  const rows = candidateRows([
+    { source: 'wy', songmid: '1', name: '晴天', quality: 'flac', verified: true },
+    { source: 'mg', songmid: '2', name: '晴天', quality: '320k', verified: false, note: '按同名同版匹配' },
+    // 普通搜索的结果没有这个字段 —— 不能被当成「没核验」
+    { source: 'tx', songmid: '3', name: '晴天', quality: '320k' },
+  ], 0)
+  const byId = Object.fromEntries(rows.map((r) => [r.platformId, r]))
+  assert.equal(byId['1'].verified, true)
+  assert.equal(byId['2'].verified, false)
+  assert.equal(byId['2'].note, '按同名同版匹配')
+  assert.equal(byId['3'].verified, true)
+  assert.equal(byId['3'].note, '')
+})

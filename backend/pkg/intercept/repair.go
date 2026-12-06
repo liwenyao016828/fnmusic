@@ -95,14 +95,6 @@ func (i *Interceptor) ReplaceTrackFromCandidate(ctx context.Context, req TrackRe
 		return TrackReplaceResult{}, fmt.Errorf("没有指定候选曲目（platform / platform_id 为空）")
 	}
 
-	res, err := i.pool.ResolveLadder(ctx, platform, platformID, i.downloadTiers())
-	if err != nil || res == nil || strings.TrimSpace(res.URL) == "" {
-		if err == nil {
-			err = fmt.Errorf("这个候选没解析出直链")
-		}
-		return TrackReplaceResult{}, fmt.Errorf("这个版本取不到直链（%s/%s）：%w", platform, platformID, err)
-	}
-
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
 		title = strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
@@ -121,9 +113,38 @@ func (i *Interceptor) ReplaceTrackFromCandidate(ctx context.Context, req TrackRe
 		Album:      strings.TrimSpace(req.Album),
 		Duration:   req.Duration,
 		CoverURL:   strings.TrimSpace(req.CoverURL),
-		Quality:    firstNonEmpty(strings.TrimSpace(req.Quality), res.Tier),
+		Quality:    strings.TrimSpace(req.Quality),
 	}
 	track = track.Normalized()
+
+	// 先按候选自己的平台取链（最快、最准）；拿不到才换渠道。
+	//
+	// 为什么允许换渠道：候选的身份是「哪一份录音」，这已经由用户点选确定；
+	// 取不到直链常常只是那条渠道自己不给（收费 / 无版权 / 解析器挂了），而同一份
+	// 录音在洛雪或外挂池里往往拿得到。换来的候选必须过同名 + 歌手 + 时长判据
+	// （复用自动下载那一套），判据不过就如实失败 —— 这是**覆盖写**，宁可留着
+	// 现场录音，也不能把别的录音盖上去。
+	res, err := i.pool.ResolveLadder(ctx, platform, platformID, i.downloadTiers())
+	linkURL, linkTier, via := "", "", ""
+	if err == nil && res != nil && strings.TrimSpace(res.URL) != "" {
+		linkURL, linkTier = res.URL, res.Tier
+	} else {
+		if err == nil {
+			err = fmt.Errorf("这个候选没解析出直链")
+		}
+		picked, ok := i.sameRecordingAttempt(ctx, track)
+		if !ok {
+			return TrackReplaceResult{}, fmt.Errorf("这个版本取不到直链（%s/%s）：%w", platform, platformID, err)
+		}
+		linkURL, linkTier = picked.Res.URL, picked.Tier()
+		via = fmt.Sprintf("；音源来自%s", replaceChannelLabel(picked.Channel, picked.Cand.Platform))
+		i.logf("[INTERCEPT] 歌曲修复改由 %s 渠道取音：%s/%s → %s/%s（%s）",
+			picked.Channel, platform, platformID, picked.Cand.Platform, picked.Cand.PlatformID, linkTier)
+	}
+	if track.Quality == "" {
+		// 老代码拿解析出来的档位回填请求里没写的音质；换了渠道之后一样回填实际档位。
+		track.Quality = linkTier
+	}
 
 	// 落盘前后各读一次文件身体 —— 结论以磁盘事实为准，不信任何一侧的应答。
 	before := AudioInfoOf(path)
@@ -132,7 +153,7 @@ func (i *Interceptor) ReplaceTrackFromCandidate(ctx context.Context, req TrackRe
 	// ⚠️ 走**强制替换**那条：坏文件的档位常常与候选一样（都是 320k），而且小到
 	// 不被下载器认成音频（<32KB）。按普通的「升级音质」口径走，结果是旁边多出一份
 	// `xxx (2).mp3`、坏的还躺在原地 —— v2.35.0 真机实测就是这个形状。
-	item, err := i.postDownloadForceReplace(ctx, fake, track, track, res.URL, res.Tier, path)
+	item, err := i.postDownloadForceReplace(ctx, fake, track, track, linkURL, linkTier, path)
 	if err != nil {
 		return TrackReplaceResult{Path: path, Before: before, Note: "下载没成功：" + err.Error()}, err
 	}
@@ -160,12 +181,36 @@ func (i *Interceptor) ReplaceTrackFromCandidate(ctx context.Context, req TrackRe
 	} else {
 		out.Note = "已替换"
 	}
+	if via != "" {
+		out.Note += via
+	}
 	i.logf("[INTERCEPT] 歌曲修复：%s ← %s/%s（%s，%s）",
-		filepath.Base(target), platform, platformID, res.Tier, out.Note)
+		filepath.Base(target), platform, platformID, linkTier, out.Note)
 	// 进度快照里那一条跟着改：换完立刻重判新文件，修好了就从待修清单划掉，
 	// 没修好（比如换来的还是假无损）就按新结论留一条。见 repair_store.go。
 	i.updateRepairScanAfterReplace(path, target)
 	return out, nil
+}
+
+// sameRecordingAttempt 在候选自己那条渠道取不到直链时，按「同名同版」去别的
+// 渠道找同一份录音。
+//
+// 判据完全复用自动下载那一套（rankedSources：歌名归一后全等 + 歌手有交集 +
+// 时长在容差内），这里不另立一套 —— 两套判据迟早会分叉，而这条路上分叉的
+// 代价是把别的录音盖进用户的曲库。洛雪「同平台 id 直问」也在那套里。
+func (i *Interceptor) sameRecordingAttempt(ctx context.Context, t online.Track) (dlAttempt, bool) {
+	attempts := i.collectDownloadAttempts(ctx, t, i.downloadTiers())
+	for _, a := range attempts {
+		if a.Res == nil || strings.TrimSpace(a.Res.URL) == "" {
+			continue
+		}
+		if a.Channel == dlChanNative {
+			// 原生 = 候选自己那条平台，上面刚试过并且失败了，不再重试一遍。
+			continue
+		}
+		return a, true
+	}
+	return dlAttempt{}, false
 }
 
 // ── 候选可用性预检（v2.37.0）─────────────────────────────────────────────
@@ -305,4 +350,16 @@ func shortSize(n int64) string {
 		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
 	}
 	return fmt.Sprintf("%.2f GB", float64(n)/(1<<30))
+}
+
+// replaceChannelLabel 把「换渠道取音」说成人话，供结论里的 Note 用。
+func replaceChannelLabel(channel, platform string) string {
+	name := online.PlatformName(strings.TrimPrefix(platform, lxSourcePrefix))
+	switch channel {
+	case dlChanLx:
+		return "洛雪 · " + name
+	case dlChanMusicDL:
+		return "下载源 · " + name
+	}
+	return name
 }

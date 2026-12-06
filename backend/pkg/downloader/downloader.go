@@ -364,7 +364,7 @@ func (d *Downloader) HandleDownloadSong(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	res, err := d.downloadSingleSong(song)
+	res, err := d.downloadSingleSongCtx(r.Context(), song)
 	if err != nil {
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"code":    500,
@@ -434,7 +434,18 @@ var ErrNoDownloadDir = errors.New("还没有被授权访问任何目录，请先
 // 不是音频 / 无损校验不过 / rename 失败…），逐条手打必漏；漏掉的那条恰好就是
 // 用户来问的那条。外壳只在一个地方收口，起手记「要下什么」，收手记「结果如何」。
 func (d *Downloader) downloadSingleSong(song SongPayload) (*SongResult, error) {
-	return d.downloadWithStaging(context.Background(), song, "")
+	return d.downloadSingleSongCtx(context.Background(), song)
+}
+
+// downloadSingleSongCtx 是带取消信号的入口：HTTP 处理器把 r.Context() 传下来。
+//
+// 为什么必须透传（2026-12-03 修复「点了暂停/停止，文件还在往盘里写」）：
+// 队列侧暂停/停止会取消取音请求的 ctx，但那时代码走的是 context.Background()，
+// 服务端这边完全不知道对端已经放弃 —— 链路还连着，io.Copy 继续把整首写完，
+// 写完之后再被告知「这条任务已经是 paused」而丢弃。用户看到的就是「停了还在下」。
+// 透传之后，对端断开 → 服务端 ctx 取消 → 立刻停止写入，已经写下的字节留给续传。
+func (d *Downloader) downloadSingleSongCtx(ctx context.Context, song SongPayload) (*SongResult, error) {
+	return d.downloadWithStaging(ctx, song, "")
 }
 
 func (d *Downloader) downloadWithStaging(ctx context.Context, song SongPayload, stageDir string) (*SongResult, error) {
@@ -767,6 +778,14 @@ func (d *Downloader) downloadInner(ctx context.Context, song SongPayload, stageD
 	// 多读 1 字节以便识别「超过上限被截断」
 	written, copyErr := copyWithProgress(tmp, io.LimitReader(body, maxDownloadBytes+1), song.ProgressKey, have, total)
 	if copyErr != nil {
+		// 暂停/停止（或请求方断开）导致的取消：绝不能删 .part —— 用户按下暂停时
+		// 界面承诺「已下载的部分会保留为可续传的临时文件」，删掉就等于把已经下好的
+		// 几十兆又变成 0。这条判断必须在 truncated 判断之前：context 取消在底层
+		// 常常表现为 "connection reset by peer"，会被 isTruncatedBody 认成断流。
+		if cerr := ctx.Err(); cerr != nil {
+			_ = tmp.Close()
+			return nil, fmt.Errorf("下载已取消（已写入 %d 字节），断点已保留：%w", have+written, cerr)
+		}
 		// 对端提前断流（unexpected EOF）不算写入失败：
 		// 已写入的数据要保留下来供下次 Range 续传，因此这里不删 .part。
 		if !isTruncatedBody(copyErr) {
@@ -841,12 +860,15 @@ func (d *Downloader) downloadInner(ctx context.Context, song SongPayload, stageD
 	if ext == "flac" {
 		if verr := flacok.ValidateFile(tmpPath); verr != nil {
 			_ = os.Remove(tmpPath)
+			// 带上文件大小：同一条「同步码丢失」在「整首下全了但正文坏」与
+			// 「只下了一小截」两种情况下含义完全不同，只报错误类型分不清
+			//（2026-12-02 海芋恋那条 kw 无损就是这么悬着的）。
 			return &SongResult{
 				SongName:  song.Name,
 				Singer:    song.Singer,
 				Status:    "failed",
 				Quality:   song.Quality,
-				Error:     "下载到的无损文件是坏流（" + verr.Error() + "），可降到 320K 重试",
+				Error:     fmt.Sprintf("下载到的无损文件是坏流（%v），文件 %d 字节，可降到 320K 重试", verr, totalWritten),
 				ErrorCode: "flac_corrupt",
 			}, fmt.Errorf("%w: %v", ErrCorruptFLAC, verr)
 		}
@@ -866,6 +888,39 @@ func (d *Downloader) downloadInner(ctx context.Context, song SongPayload, stageD
 				Error:     "下载到的无损文件是坏流（" + verr.Error() + "），可降到 320K 重试",
 				ErrorCode: "lossless_corrupt",
 			}, fmt.Errorf("%w: %v", ErrCorruptLossless, verr)
+		}
+	}
+
+	// 取消落在「已经全部下完、还没入库」的窄窗口时，按暂停处理：.part 留下，
+	// 不装进库 —— 否则界面显示 paused/stopped，磁盘上却凭空多了一首歌。
+	if cerr := ctx.Err(); cerr != nil {
+		return nil, fmt.Errorf("下载已取消（已写入 %d 字节），断点已保留：%w", totalWritten, cerr)
+	}
+
+	// 升级音质前用**实际**档位复核一次（2026-12-03 修复「越升级越差」）。
+	//
+	// shouldUpgradeOver 比的是「请求的档位」与盘上的实际档位：源头声称 flac、实际
+	// 回了一首 128k mp3 时那一步会放行（flac > 320k），rename 于是把用户盘上的
+	// 320k 换成了 128k。这里拿**已经落盘的这份文件**重新判档（容器用魔数嗅出来的
+	// ext，mp3 读第一帧标称码率），不高于旧的就收手：按「已存在」返回旧文件，
+	// 让队列把这条记成已有，而不是一次静默降级。
+	//
+	// 例外是「指定替换」（ForceReplace + DestBase，歌曲修复）：用户点名要换掉
+	// 那份坏文件，即使新文件档位不高也得换 —— 那里的目标本来就不是音质。
+	if replacePath != "" && !staging && !song.forceReplaceHere() {
+		if ok, newTier, oldTier := actualTierBeatsExisting(tmpPath, ext, replacePath); !ok {
+			log.Printf("[DOWNLOAD] 源实际档位 %s 不高于已有 %s，保留原文件、跳过替换：%s",
+				newTier, oldTier, replacePath)
+			_ = os.Remove(tmpPath)
+			return &SongResult{
+				SongName:     song.Name,
+				Singer:       song.Singer,
+				Status:       "already_exists",
+				Path:         filepath.ToSlash(replacePath),
+				Quality:      oldTier,
+				ActualFormat: strings.TrimPrefix(strings.ToLower(filepath.Ext(replacePath)), "."),
+				Error:        fmt.Sprintf("音源实际给的是 %s，不高于已有的 %s，已保留原文件", newTier, oldTier),
+			}, nil
 		}
 	}
 
@@ -1364,6 +1419,19 @@ func (s SongPayload) shouldUpgradeOver(existing string) bool {
 		return false
 	}
 	return sameTierDifferentContainer(s.Quality, existing)
+}
+
+// actualTierBeatsExisting 用**已经下到临时文件里的那份内容**重新判档，回答
+// 「它是否真的比盘上那份更值得替换」。
+//
+// tmpPath 的容器用显式 ext 判（ext 是魔数嗅出来的，不能靠 .part 扩展名）；existingPath
+// 按自己的扩展名判。为什么必须补这一刀：shouldUpgradeOver 比的是「请求的档位」，
+// 而音源声称无损、实际回 128k mp3 时那一步照样放行（flac > 320k），直接 rename
+// 就是把用户盘上的 320k 换成 128k —— 「越升级越差」。
+func actualTierBeatsExisting(tmpPath, ext, existingPath string) (ok bool, newTier, oldTier string) {
+	newTier = audioext.TierOfFileAs(tmpPath, ext)
+	oldTier = audioext.TierOfFile(existingPath)
+	return audioext.TierRank(newTier) > audioext.TierRank(oldTier), newTier, oldTier
 }
 
 func findExistingAudio(destDir, base string) (string, bool) {

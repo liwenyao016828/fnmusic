@@ -547,7 +547,15 @@ func (m *MusicDL) search(ctx context.Context, keyword string, sources []string, 
 	wg.Wait()
 
 	if late > 0 {
-		m.logf("[MUSICDL] %d/%d 个源在 %s 预算内没回来（不记失败）", late, len(ask), timeout)
+		// 「没回来」有几种：没等够（超预算）、我们取消了、源在冷却期。
+		// 都不记失败 —— 记了就等于让一次切歌/一次超时把源拖黑。
+		m.logf("[MUSICDL] %d/%d 个源这次没回来（不记失败）", late, len(ask))
+	}
+
+	if ctx != nil && ctx.Err() != nil && len(items) == 0 {
+		// 上游没给任何东西，而原因是我们自己不等了 —— 如实交回取消，别伪装成
+		// 「源全部不可用」，否则调用方会把它当成渠道故障去降级/记健康度。
+		return nil, ctx.Err()
 	}
 
 	if failed == len(ask) && len(items) == 0 {
@@ -574,6 +582,13 @@ func (m *MusicDL) searchOne(ctx context.Context, keyword, src string, limit int,
 	var resp musicdlSearchResp
 	if err := m.postJSON(ctx, "/search", payload, &resp, timeout); err != nil {
 		if budgeted && isDeadline(err) {
+			return nil, false, true
+		}
+		// 调用方自己取消（用户切歌、网页关掉、上层 request 超时被丢弃）不等于
+		// 这个源坏了。以前这里一律记失败 —— 一次切歌就能把十几个源同时打进
+		// 冷却，之后每次兜底都是满屏「N 个源都在冷却期，本次不再问」，
+		// 整条 dl 渠道静默失效（2026-12-02 真机：16 个源全部在冷却里）。
+		if isCallerCanceled(ctx, err) {
 			return nil, false, true
 		}
 		m.markSourceFailed(src, err.Error())
@@ -603,6 +618,17 @@ func (m *MusicDL) searchOne(ctx context.Context, keyword, src string, limit int,
 
 	m.markSourceOK(src)
 	return out, true, false
+}
+
+// isCallerCanceled 判断这次失败是不是「我们这边先不问了」。
+//
+// 两种来源都要认：ctx 已被取消（最可靠），以及 err 本身是 context.Canceled
+// （有些包装会把 ctx 的错误原样抛上来）。
+func isCallerCanceled(ctx context.Context, err error) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	return err != nil && errors.Is(err, context.Canceled)
 }
 
 // isDeadline 判断这次失败是不是「时间到了」而不是「源报错」。

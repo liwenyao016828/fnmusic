@@ -992,7 +992,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch, nextTick, provide } from 'vue'
 import { lxRuntime } from './engine/lx-runtime'
 import { SearchAPI, SourcesAPI, NasAPI, AppAPI } from './api/client'
 import { withBase } from './services/basePath.js'
@@ -1520,6 +1520,15 @@ const playlist = ref([])
 const currentIndex = ref(0)
 const lyricData = ref('')
 const transData = ref('')
+/**
+ * 试听通道（2026-12-06）：「换版本」抽屉里的搜索结果要能逐首放音。
+ *
+ * 抽屉同时挂在 TidyView / NasExplorer / OrganizeView / LiveReplacePanel 下，
+ * 逐层往上 emit 会把「试听」这件事摊进四个组件；播放器本来就只有底部这一套，
+ * 所以直接 provide 下去。抽屉不自己造 audio —— 两个 audio 会两首同时响，
+ * 而且和全局的上一首/下一首、音量、进度全都脱节。
+ */
+provide('repairCandidatePlayer', { currentSong, isPlaying, isResolving, playSong, togglePlay })
 const savedSource = loadPref('active_source_meta', '')
 let initialSource = null
 try {
@@ -1689,7 +1698,13 @@ function urlHostOf(url) {
   }
 }
 
-async function playSong(songOrPayload) {
+/**
+ * @param {object} songOrPayload
+ * @param {{exactVersion?: boolean}} [opts]
+ *   exactVersion=true 表示「用户点的是这一版」：取链失败就如实报失败，
+ *   不再走跨平台换源兜底 —— 试听换版本时把《晴天》播成别的版本，比不放更糟。
+ */
+async function playSong(songOrPayload, { exactVersion = false } = {}) {
   // 只切歌、不展开大屏：列表点歌与切歌时界面不该被全屏盖住（2026-09-27 用户反馈）
 
   let song = songOrPayload
@@ -1771,7 +1786,7 @@ async function playSong(songOrPayload) {
   let resolvedHeaders = {}
   // 跨源换源命中时记下「换到了哪家、哪一版」，成功后单独写一条换源日志
   let altHit = null
-  const altPlatforms = ['kw', 'tx', 'kg'].filter(p => p !== platform)
+  const altPlatforms = exactVersion ? [] : ['kw', 'tx', 'kg'].filter(p => p !== platform)
 
   try {
     try {
@@ -1788,7 +1803,7 @@ async function playSong(songOrPayload) {
 
     // 智能跨源换源匹配 (Cross-platform song match fallback, 类似洛雪换源播放机制)
     // 当原平台无法解析（例如 WY 接口受限或 VIP 付费独家），自动跨平台匹配 KW、TX 的同名音轨
-    if (!resolvedUrl && thisSession === currentSessionId && song?.name) {
+    if (altPlatforms.length && !resolvedUrl && thisSession === currentSessionId && song?.name) {
       console.log(`[PLAY] 原平台 [${platform}] 解析失败，启动智能跨平台换源匹配: "${song.name}"...`)
 
       for (const altP of altPlatforms) {

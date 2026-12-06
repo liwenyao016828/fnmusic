@@ -64,6 +64,7 @@ type Handler struct {
 	disp   Dispatcher
 	mu     sync.Mutex
 	active map[string]bool // 正在运行的监控 ID
+	cancel map[string]bool // 用户请求停止当前轮；不改变订阅 Enabled
 	// TaskStats 任务统计（最近一次运行的概况）
 	lastRun map[string]*Run
 }
@@ -74,6 +75,7 @@ func NewHandler(store *Store, disp Dispatcher) *Handler {
 		store:   store,
 		disp:    disp,
 		active:  make(map[string]bool),
+		cancel:  make(map[string]bool),
 		lastRun: make(map[string]*Run),
 	}
 }
@@ -493,7 +495,43 @@ func (h *Handler) tryAcquire(id string) bool {
 func (h *Handler) release(id string) {
 	h.mu.Lock()
 	delete(h.active, id)
+	delete(h.cancel, id)
 	h.mu.Unlock()
+}
+
+// HandleStop 仅请求中止当前运行轮，不更改订阅的 Enabled 状态。
+func (h *Handler) HandleStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		errJSON(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	id := extractActionPath(r.URL.Path, "stop")
+	if id == "" {
+		errJSON(w, http.StatusBadRequest, "缺少监控 ID")
+		return
+	}
+	if _, ok := h.store.GetMonitor(id); !ok {
+		errJSON(w, http.StatusNotFound, "监控不存在")
+		return
+	}
+	h.mu.Lock()
+	if !h.active[id] {
+		h.mu.Unlock()
+		errJSON(w, http.StatusConflict, "该订阅当前没有正在执行的轮次")
+		return
+	}
+	h.cancel[id] = true
+	h.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"code": 200, "message": "已请求停止当前轮；已提交的下载任务可能仍会完成",
+		"data": map[string]interface{}{"monitor_id": id, "stopping": true},
+	})
+}
+
+func (h *Handler) stopRequested(id string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.cancel[id]
 }
 
 // RunOnce 执行一轮监控：发现 → 过滤 → 登记/下载 → 记录结果。
@@ -685,6 +723,11 @@ func (h *Handler) RunOnce(mon *Monitor) *Run {
 		// 「停止」要能中断**已经开跑的这一轮** —— 否则用户点了停止，这一轮还会
 		// 继续登记「待下载」（配了服务型音源时还会继续落盘），看起来就是「没停掉」。
 		// 调度那侧只拦「下一轮」，拦不住正在跑的这一轮。
+		if h.stopRequested(mon.ID) {
+			stoppedEarly = true
+			logLines = append(logLines, "！用户已停止本轮（剩余曲目未处理；已提交的下载任务可能仍会完成）")
+			break
+		}
 		if m, ok := h.store.GetMonitor(mon.ID); ok && !m.Enabled {
 			stoppedEarly = true
 			logLines = append(logLines, "！订阅已停止，本轮中止（剩余曲目未处理）")

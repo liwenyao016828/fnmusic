@@ -352,7 +352,7 @@ func (i *Interceptor) handleQulvDownloadOnline(w http.ResponseWriter, r *http.Re
 		} else if err == online.ErrNoResolver {
 			msg = "该平台没有可用的直链解析器"
 		}
-		i.logf("[QULV] 下载解析失败 %s（%s/%s）：%v", guid, track.Platform, track.PlatformID, err)
+		i.logf("[QULV] 下载解析失败 %s（guid %s）：%v", trackLabel(track.Title, track.Artist()), shortID(guid), err)
 		i.recordAutoDownload(online.AutoLogEntry{
 			Trigger: TriggerPageClick, GUID: guid,
 			Title: track.Title, Artist: track.Artist(),
@@ -416,7 +416,7 @@ func (i *Interceptor) handleQulvDownloadOnline(w http.ResponseWriter, r *http.Re
 	}
 	i.recordAutoDownload(rec)
 
-	i.logf("[QULV] 落盘在线曲目 %q — %s（%s/%s）", track.Title, track.Artist(), track.Platform, track.PlatformID)
+	i.logf("[QULV] 落盘在线曲目 %s（%s · %s）", trackLabel(track.Title, track.Artist()), track.Platform, shortID(track.PlatformID))
 	// 如实回传「实际从哪儿、什么音质下来的」——界面要拿它显示，不能只报原平台。
 	writeJSON(w, status, map[string]any{
 		"code": 200, "message": "success",

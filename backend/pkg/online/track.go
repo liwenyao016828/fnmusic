@@ -255,4 +255,9 @@ var platformNames = map[string]string{
 	"tx": "QQ音乐",
 	"kg": "酷狗",
 	"kw": "酷我",
+	// 下面三家只有外挂池（musicdl）里有；换源之后它们会出现在日志与提示里，
+	// 直接甩短码给用户看没意义。
+	"mg": "咪咕",
+	"bq": "千千",
+	"bi": "B站",
 }

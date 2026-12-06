@@ -203,8 +203,11 @@ func (f *fakeAllTiers) ResolveAtTier(ctx context.Context, id, tier string) (*onl
 // ── 坏流降档（corruptFallback）──────────────────────────────────────────
 //
 // 2026-10-30 端到端实测发现的第二类失败：解析成功、文件也下回来了，但逐帧
-// CRC 校验判它是坏 FLAC（同一首的无损直链本身就是坏的）。这种失败换条无损
-// 直链没意义，换档才有救 —— 320K 是另一条编码链路。
+// CRC 校验判它是坏 FLAC（同一首的无损直链本身就是坏的）。
+//
+// 2026-12-02 补：坏流是「这一家的这条直链坏了」，所以主循环的顺序改成
+// **先换源同档、再降档**（见 sameTierRemaining）—— 别家音源的同档直链通常是
+// 另一条转码链路，能拿到无损就没必要降 320k。降档只在前者也没有/也失败时才走。
 
 // isCorruptLossless 判定：downloadFailure 带 error_code=flac_corrupt 要认得出，
 // 老格式（纯文本含「坏流」）也要认得出，普通错误不能误判。
@@ -265,6 +268,26 @@ func TestCorruptFallbackNeedsNativeResolver(t *testing.T) {
 	src := attempt{channel: config.DLChannelLx, tier: "flac", url: "https://bad", label: "lx"}
 	if fb := cfg.corruptFallback(context.Background(), src, it); fb != nil {
 		t.Fatalf("洛雪伪源无原生解析入口，不该生成重试，得到 %+v", fb)
+	}
+}
+
+// sameTierRemaining：坏流之后先找「同档位的另一条直链」，找不到才降档。
+func TestSameTierRemainingPrefersAnotherSourceAtSameTier(t *testing.T) {
+	rest := []attempt{
+		{channel: config.DLChannelNative, tier: online.Tier320k, url: "https://a/320", label: "native/wy"},
+		{channel: config.DLChannelMusicDL, tier: online.TierLossless, url: "https://b/flac", label: "dl/mg"},
+	}
+	got := sameTierRemaining(rest, online.TierLossless)
+	if got == nil || got.url != "https://b/flac" {
+		t.Fatalf("应挑出同档位的另一条候选，得到 %+v", got)
+	}
+	// 只剩更低档 → 没有同档可换（由降档逻辑接手）
+	if got := sameTierRemaining(rest[:1], online.TierLossless); got != nil {
+		t.Fatalf("没有同档候选时应返回 nil，得到 %+v", got)
+	}
+	// 空 URL 不是候选
+	if got := sameTierRemaining([]attempt{{tier: online.TierLossless, url: " "}}, online.TierLossless); got != nil {
+		t.Fatalf("空直链不算候选，得到 %+v", got)
 	}
 }
 
@@ -333,5 +356,50 @@ func TestCorruptFallbackAcceptsHigherThanAsked(t *testing.T) {
 	}
 	if fb.tier != "flac" {
 		t.Fatalf("应按平台实际档位接住，得到 %q", fb.tier)
+	}
+}
+
+// corruptFallbackViaChannels：原生解析给不出低档直链时，要回头问洛雪脚本。
+//
+// 2026-12-03 的真实案例（浪漫爱 / 启程 / 我还想她）：无损直链是洛雪给的、下回来
+// 是坏流，降档时 QQ 未登录恒回「曲目在该平台不可播放」，于是三首整首失败 ——
+// 而那个脚本本来就能给 320k，只是从未被按低档再问一次。
+func TestCorruptFallbackAsksLxWhenNativeDead(t *testing.T) {
+	lx := &pinLx{bytesOnResolve: 8 << 20} // 8MB / 269s ≈ 320k
+	cfg := FetcherConfig{
+		Lx:       lx,
+		Channels: func() []string { return []string{"native", "lx"} },
+		Scripts:  func() []string { return []string{"星海音乐源.js"} },
+	}
+	it := Item{Name: "浪漫爱", Singer: "江语晨", Platform: "tx", PlatformID: "qqid", Duration: 269, Quality: "flac"}
+	a := attempt{channel: config.DLChannelNative, tier: "flac", url: "https://bad/flac", source: "tx", label: "native/tx"}
+
+	fb := cfg.corruptFallbackTo(context.Background(), a, it, online.Tier320k)
+	if fb == nil {
+		t.Fatal("原生解析无解时应回头问洛雪脚本，而不是判整首失败")
+	}
+	if fb.channel != config.DLChannelLx {
+		t.Fatalf("降档重试应来自洛雪渠道，得到 %q", fb.channel)
+	}
+	if !strings.Contains(fb.url, "lx/") {
+		t.Fatalf("URL 应该是洛雪给的直链，得到 %q", fb.url)
+	}
+	if online.TierRank(fb.tier) > online.TierRank(online.Tier320k) {
+		t.Fatalf("降档结果的档位不能高于目标 320k，得到 %q", fb.tier)
+	}
+}
+
+// 洛雪只回「拿不到能下得动的」（unproven）时，不能当成降档成功 ——
+// 否则队列会拿一条根本下不动的直链去重试，白耗一轮。
+func TestCorruptFallbackIgnoresUnprovenLx(t *testing.T) {
+	cfg := FetcherConfig{
+		Lx:       &pinLx{unproven: "宿主没有交回任何候选"},
+		Channels: func() []string { return []string{"lx"} },
+		Scripts:  func() []string { return []string{"星海音乐源.js"} },
+	}
+	it := Item{Name: "浪漫爱", Singer: "江语晨", Platform: "tx", PlatformID: "qqid", Duration: 269, Quality: "flac"}
+	a := attempt{channel: config.DLChannelLx, tier: "flac", url: "https://bad/flac", source: "tx", label: "lx/星海音乐源.js"}
+	if fb := cfg.corruptFallbackTo(context.Background(), a, it, online.Tier320k); fb != nil {
+		t.Fatalf("只有 unproven 候选时不该降档成功，得到 %+v", fb)
 	}
 }

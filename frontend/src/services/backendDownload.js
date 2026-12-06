@@ -75,6 +75,8 @@ export function normalizeBackendTask(it) {
     platform: o.platform || '',
     platformId: o.platform_id || o.platformId || '',
     quality: o.quality || '',
+    // pin_script：任务被指定「只走这个洛雪脚本」（文件名），空 = 按渠道顺序问全部。
+    pinScript: o.pin_script || o.pinScript || '',
     status: String(o.status || 'pending').toLowerCase(),
     error: o.error || '',
     path: o.path || '',

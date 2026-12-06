@@ -3,6 +3,7 @@ package flacok
 import (
 	"bufio"
 	"encoding/binary"
+	"fmt"
 	"io"
 )
 
@@ -19,6 +20,11 @@ type bitReader struct {
 	acc  uint64 // 位累加器（高位在前）
 	n    int    // acc 里还有几位
 	fail error  // 第一次读失败（EOF 等），此后一直返回它
+
+	// consumed 是从流里**真正取走**的字节数（含跳过的元数据块）。报错时要靠它
+	// 说出「坏在第几字节」，否则拿到「同步码丢失」也不知道是末尾补齐位还是
+	// 正文中间断了 —— 2026-12-02 一条 kw 无损坏流就卡在这个信息缺口上。
+	consumed int64
 
 	inFrame  bool // 当前处在一帧之内（crc16 才有意义）
 	inHeader bool // 当前处在帧头之内（crc8 才有意义）
@@ -74,6 +80,7 @@ func (b *bitReader) nextByte() (byte, bool) {
 		}
 		return 0, false
 	}
+	b.consumed++
 	switch b.mode {
 	case modeBoth:
 		if b.inHeader {
@@ -213,10 +220,36 @@ func (b *bitReader) peekTag() bool {
 //
 // 注意：readBits 会提前读进 4 个字节做位缓冲（b.n 位里可能还压着没用的补齐位），
 // 所以要按「位缓冲剩余 + 底层剩余」算总剩余位数，不能只看 b.n。
-func (b *bitReader) atTailPadding() bool {
+// atTailPadding 判断「帧边界之后剩下的那点东西」是不是可以当正常结束。
+//
+// 两种情况：
+//  1. 剩下不到 6 个字节 —— 连一个最短帧头都放不下，只能是收尾补齐位；
+//  2. 整首的采样已经走满（STREAMINFO 说了 totalSamples，逐帧累计到了），
+//     后面的字节只能是附加数据。
+//
+// 第 2 条是 2026-12-03 加的。之前只看第 1 条，结果 QQ 音乐经洛雪的无损会在
+// 文件末尾统一多挂 14 个字节（所有文件都恰好 14 字节、偏移各不相同），
+// 逐帧 CRC-16 全过的好文件被整首判成「同步码丢失」，白丢一条无损还要降档重下。
+func (b *bitReader) atTailPadding(si streamInfo, samplesDone uint64) bool {
+	if si.totalSamples > 0 && samplesDone >= si.totalSamples {
+		return true
+	}
 	rest, _ := b.r.Peek(6)
 	totalBits := uint64(b.n) + uint64(len(rest))*8
 	return totalBits < 6*8
+}
+
+// describeRest 描述「帧边界之后还剩多少字节」—— 只用于报错文案。
+//
+// 位缓冲里可能还压着几位（b.n），加上底层还能 peek 到的字节数。
+// Peek 一次最多看 64 字节，所以超过 64 时只能说「≥64」。
+func describeRest(b *bitReader) string {
+	p, _ := b.r.Peek(64)
+	total := (b.n+7)/8 + len(p)
+	if len(p) >= 64 {
+		return fmt.Sprintf("≥%d 字节", total)
+	}
+	return fmt.Sprintf("%d 字节", total)
 }
 
 // ── CRC ──

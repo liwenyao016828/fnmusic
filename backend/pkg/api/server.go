@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"io/fs"
@@ -41,7 +42,7 @@ import (
 )
 
 // CurrentVersion 应用版本号。发布新版本时与 fpk-package/manifest 的 version 同步修改。
-const CurrentVersion = "2.39.0"
+const CurrentVersion = "2.41.5"
 
 // CurrentAppName 对外暴露的应用标识，必须与 fpk-package/manifest 的 appname 一致。
 //
@@ -189,6 +190,11 @@ type Server struct {
 
 	// 洛雪取音的按源冷却快照（见 pkg/api/lxcool.go / pkg/intercept/lxhealth.go）。
 	lxCoolSnapshot func() []intercept.LxCoolInfo
+	// 洛雪音源脚本的成功率快照（见 pkg/api/lxscripts.go / pkg/intercept/lxscriptstats.go）。
+	lxScriptsSnapshot func() []intercept.LxScriptInfo
+	// 「同名同版」候选检索：Live 替换的候选列表要能看见洛雪 / 外挂池里的同一份录音
+	// （见 pkg/intercept 的 SameRecordingCandidates）。nil = 只列网易云核验过的原唱版。
+	sameRecordingSearch func(ctx context.Context, title, artist string, wantSec int) []online.Track
 
 	apiToken string
 	// authMode 生效的鉴权模式（none / lan / token），由 FN_AUTH_MODE + FN_API_TOKEN 解析
@@ -673,6 +679,8 @@ func (s *Server) handleMonitorSubroutes(w http.ResponseWriter, r *http.Request) 
 	switch {
 	case strings.HasSuffix(path, "/run"):
 		s.monitorAPI.HandleRun(w, r)
+	case strings.HasSuffix(path, "/stop"):
+		s.monitorAPI.HandleStop(w, r)
 	case strings.HasSuffix(path, "/discover"):
 		s.HandleDiscover(w, r)
 	default:

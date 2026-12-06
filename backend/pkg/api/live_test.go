@@ -220,7 +220,7 @@ func TestLiveScanAPIReportsAuthorizedLiveFiles(t *testing.T) {
 
 func TestLiveReplaceAPIRequiresPreviewBoundToFileAndCandidate(t *testing.T) {
 	preview := liveFixture(t, "Singer - Song (Live).wav")
-	preview.candidates = []search.UnifiedSong{{Source: "wy", Songmid: "12"}}
+	preview.candidates = []liveCandidate{{UnifiedSong: search.UnifiedSong{Source: "wy", Songmid: "12"}, Verified: true}}
 	s := &Server{downloader: &downloader.Downloader{}, backendCfg: backenddl.FetcherConfig{Pool: &online.Pool{}}}
 	revision, err := s.livePreviews.issue(preview)
 	if err != nil {
@@ -264,5 +264,58 @@ func TestFindLiveReleasesUsesOriginalCreditFromTheNativeCatalog(t *testing.T) {
 	})
 	if err != nil || len(list) != 1 || list[0].Songmid != "12" || strings.Join(queries, ",") != "Song Performer,Song" {
 		t.Fatalf("unexpected original candidates: %+v (%v), queries %v", list, err, queries)
+	}
+}
+
+func TestMergeLiveCandidatesKeepsVerifiedFirstAndDedupes(t *testing.T) {
+	verified := []search.UnifiedSong{
+		{Source: "wy", Songmid: "12", Name: "Song", Singer: "Performer"},
+		{Source: "wy", Songmid: "12", Name: "Song", Singer: "Performer"}, // 重复
+		{Source: "wy", Name: "没有 id 的行"},                                 // 没 id，丢掉
+	}
+	same := []online.Track{
+		// 与核验行同一首（同平台同 id）→ 不该重复出现
+		{Platform: "wy", PlatformID: "12", Title: "Song", Artists: []string{"Performer"}},
+		{Platform: "mg", PlatformID: "99", Title: "Song", Artists: []string{"Performer"}, Album: "Album", Duration: 240, Quality: "320k"},
+	}
+
+	list := mergeLiveCandidates(verified, same)
+	if len(list) != 2 {
+		t.Fatalf("应有 2 条（1 核验 + 1 同名同版），得到 %d 条：%+v", len(list), list)
+	}
+	if !list[0].Verified || list[0].Songmid != "12" {
+		t.Errorf("第一条应是核验过的原唱版，得到 %+v", list[0])
+	}
+	if list[1].Verified {
+		t.Errorf("第二条是「同名同版」匹配，不该标成已核验：%+v", list[1])
+	}
+	if list[1].Source != "mg" || list[1].Songmid != "99" || list[1].Singer != "Performer" ||
+		list[1].Name != "Song" || list[1].Album != "Album" || list[1].Duration != 240 || list[1].Quality != "320k" {
+		t.Errorf("同名同版行的字段没搬全：%+v", list[1])
+	}
+	if list[1].Note == "" {
+		t.Error("同名同版行必须带一句说明，否则用户分不清它没被核验过")
+	}
+}
+
+func TestMergeLiveCandidatesCapsSameRecordingRows(t *testing.T) {
+	same := make([]online.Track, 0, 20)
+	for i := 0; i < 20; i++ {
+		same = append(same, online.Track{
+			Platform:   "mg",
+			PlatformID: string(rune('a' + i)),
+			Title:      "Song",
+			Artists:    []string{"Performer"},
+		})
+	}
+
+	list := mergeLiveCandidates(nil, same)
+	if len(list) != 8 {
+		t.Fatalf("同名同版行封顶 8 条，得到 %d 条", len(list))
+	}
+	for _, c := range list {
+		if c.Verified {
+			t.Fatalf("没有核验结果时不该出现 Verified=true 的行：%+v", c)
+		}
 	}
 }

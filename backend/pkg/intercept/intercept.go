@@ -221,6 +221,12 @@ type Config struct {
 	// 注意它是**现取**的：用户在设置页改完勾选，下一次取链就该按新名单走，
 	// 不该等重启。
 	LxSourceNames func() []string
+	// LxScriptsAuto 返回「要不要按成功率自动挑洛雪脚本」；LxScriptsLimit 返回
+	// 自动模式下最多问几个（缺省 8）。两者都是**现取**的：设置页改完下一轮就生效。
+	//
+	// nil = 不自动挑，名单里全部照问（老行为）—— 与 LxSourceNames 的 nil 语义一致。
+	LxScriptsAuto  func() bool
+	LxScriptsLimit func() int
 	// PlatformsFunc 返回「参与在线搜索合并」的平台，**现取**；nil 时用 Platforms
 	// （或内置默认：网易 + QQ）。
 	//
@@ -676,6 +682,14 @@ type Interceptor struct {
 	lxResolve      func(ctx context.Context, source string, info map[string]any, quality string) (string, int64, error)
 	lxResolveAll   func(ctx context.Context, source string, info map[string]any, quality string, scripts []string) ([]lxnode.Candidate, error)
 	lxSourceNames  func() []string
+	// lxScriptsAuto / lxScriptsLimit 是「洛雪音源按成功率自动取前 N 个」的开关与上限
+	// （2026-12-01 用户要求，见 lxscriptstats.go）。nil = 没接这条线 → 照问全部。
+	lxScriptsAuto  func() bool
+	lxScriptsLimit func() int
+	// lxStatMu/lxStats 是「每个洛雪脚本问了几次、交回几次」的记账表。
+	lxStatMu  sync.Mutex
+	lxStats   map[string]*lxScriptStat
+	lxPickKey string // 上一次自动挑选的结果（只在变化时打日志）
 
 	// lxMu/lxItems 是「洛雪搜索结果 → 取链时要喂回去的那条记录」的暂存。
 	//
@@ -711,6 +725,19 @@ type Interceptor struct {
 	// 最后只能靠 curl /api/config 才发现总开关是 false。
 	chartLogMu        sync.Mutex
 	chartDisabledSeen bool
+
+	// chartRefsSeen 是「上次见到的注入名单」—— 用来发现名单变了（见 vchart.go 的
+	// noteChartRefsChanged）。名单一变就把空榜缓存作废，让「取消注入 → 重新注入」
+	// 立刻生效，而不是被 5 分钟前的空结果挡住。
+	chartRefsSeen string
+
+	// chartFetchMu / chartFetchInFlight：同一个榜单的取数**同时只跑一份**
+	// （见 vchart.go 的 chartPlaylistCached）。
+	//
+	// 为什么需要：取数已经脱钩 ctx（客户端取消也不掐断），被丢下的请求会继续
+	// 把取数跑完；没有这层去重，用户连续刷新歌单页就会把同一个榜取好几遍。
+	chartFetchMu       sync.Mutex
+	chartFetchInFlight map[string]*chartFetchCall
 
 	statsMu sync.Mutex
 	stats   map[string]int
@@ -795,6 +822,8 @@ func New(cfg Config) *Interceptor {
 		lxResolve:               cfg.LxResolve,
 		lxResolveAll:            cfg.LxResolveAll,
 		lxSourceNames:           cfg.LxSourceNames,
+		lxScriptsAuto:           cfg.LxScriptsAuto,
+		lxScriptsLimit:          cfg.LxScriptsLimit,
 		lyricFetch:              lyricFetcher,
 		store:                   store,
 		userCache:               make(map[string]userEntry, 16),

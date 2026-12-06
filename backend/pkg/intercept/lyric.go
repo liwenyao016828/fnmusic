@@ -110,7 +110,7 @@ func (i *Interceptor) lyricFor(fakeID string) string {
 	select {
 	case text = <-ch:
 	case <-time.After(lyricFetchBudget):
-		i.logf("[INTERCEPT] 取歌词超时，本次不给歌词：%s", track.RealID())
+		i.logf("[INTERCEPT] 取歌词超时，本次不给歌词：%s", trackLabel(track.Title, track.Artist()))
 	}
 
 	i.lyricMu.Lock()

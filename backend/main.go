@@ -93,6 +93,12 @@ func main() {
 
 	sourcesMgr := sources.NewManager(cfgMgr, nil, "")
 
+	// 每日测速结算（2026-12-02 用户：「每天每小时测试一次，记录每天成功率最高的 5 个，
+	// 每日自动启动前 5 个音源」）——账本落 `<数据目录>/probe_stats.json`：
+	// 网页端每探测一次就上报成绩，服务端按天累计；每日重排只读账本，不自己发请求。
+	probeStats := sources.LoadProbeStats(filepath.Join(cfgMgr.DataDir(), "probe_stats.json"))
+	sourcesMgr.AttachProbeStats(probeStats)
+
 	// 2.1 曲库文件命名格式（`歌曲名 - 歌手名` / `歌手名 - 歌曲名`）
 	//
 	// 这是个**进程级约定**：下载写入（downloader/tee）与扫描读取（nas/tidy）都按它走，
@@ -285,33 +291,21 @@ func main() {
 			// 否则宿主匹配不到，会直接回「选中的音源在宿主里不存在」。
 			LxSourceNames: func() []string {
 				c := cfgMgr.Get()
-				active := map[string]bool{}
-				for _, id := range c.ActiveIDs() {
-					active[id] = true
-				}
-				out := make([]string, 0, len(c.CustomSources))
-				seen := map[string]bool{}
-				for _, cs := range c.CustomSources {
-					// 与落盘同一口径：active 为空（老配置）时全算选中。
-					if len(active) > 0 && !active[cs.ID] {
-						continue
-					}
-					if strings.TrimSpace(cs.Script) == "" || strings.TrimSpace(cs.Name) == "" {
-						continue
-					}
-					// 文件名必须用**落盘那套**转换（lxnode.ScriptFileName）：
-					// 同名脚本会落成同一个文件（真机上就有两个都叫「全豆要[聚合音源]」），
-					// 所以顺手去重 —— 重复问同一个文件没有意义，只是多等一轮。
-					file := lxnode.ScriptFileName(cs.Name)
-					if seen[file] {
-						continue
-					}
-					seen[file] = true
-					out = append(out, file)
+				// 与落盘**同一套**文件名分配（lxnode.AssignScriptFiles）：
+				// 同名源会被错开成不同文件，两边算出来的名单必须一模一样，
+				// 否则宿主里找不到那个名字。
+				files := lxnode.AssignScriptFiles(lxScriptEntries(c))
+				out := make([]string, 0, len(files))
+				for _, f := range files {
+					out = append(out, f.File)
 				}
 				return out
 			},
-			Pool: pool,
+			// 洛雪音源脚本按成功率自动挑前 N 个（2026-12-01 用户要求）。
+			// 现取：设置页改完下一轮取链就按新值走。
+			LxScriptsAuto:  func() bool { return cfgMgr.Get().LxScriptsAutoOn() },
+			LxScriptsLimit: func() int { return cfgMgr.Get().LxScriptsLimitN() },
+			Pool:           pool,
 			// 参与「官方页面搜索合并」的平台 = 内置默认（网易 + QQ）
 			// ∪ 当前启用的外挂平台。
 			//
@@ -338,6 +332,13 @@ func main() {
 			tkErr = err
 			tk = nil
 		}
+	}
+
+	// 榜单名单一改就把「空榜缓存」作废（2026-12-06 用户报的「取消注入后再次注入
+	// 也无效」：重新注入走的还是同一个缓存键，没有这个作废动作就会被 5 分钟前
+	// 的空结果挡住）。配置一保存就回调这里 —— 不必等下一次列歌单才发现名单变了。
+	if ic != nil {
+		cfgMgr.OnUpdate(func(config.AppConfig) { ic.InvalidateChartCache() })
 	}
 
 	// 4. Initialize HTTP API Server
@@ -468,6 +469,10 @@ func main() {
 		server.SetDailyPrebuild(ic.ReloadDailyPrebuild, ic.DailyPrebuildRunning)
 		// 洛雪取音的按源冷却快照：只读，给排障用（「这批歌为什么取不到音」）。
 		server.SetLxCool(ic.LxCoolSnapshot)
+		server.SetLxScripts(ic.LxScriptSnapshot)
+		// Live 替换的候选列表要能看见洛雪 / 外挂池里的同一份录音（2026-12-01 用户要求
+		// 「加候选行」）。只喂检索，不碰核验 —— 核验仍走网易云 credit。
+		server.SetSameRecordingSearch(ic.SameRecordingCandidates)
 	}
 
 	// 服务端洛雪宿主（goal-a5eb2a23 ⑤ 方案 b）—— 缺省关。
@@ -483,29 +488,18 @@ func main() {
 		// 而脚本正文存在配置里（前端要拿它去浏览器执行）。
 		// ⚠️ 少了这一步，宿主起来也是**零脚本**（2026-10-08 实测确认过），
 		// 洛雪那条路静默不可用 —— 见 pkg/lxnode/sync.go 顶部。
-		scripts := map[string]string{}
-		active := map[string]bool{}
-		for _, id := range c.ActiveSourceIDs {
-			active[id] = true
-		}
-		for _, cs := range c.CustomSources {
-			// 只落**启用中**的那些：池里该出现的是用户勾选过的源。
-			// active 为空（老配置没这个字段）时全落 —— 与「没设置过 = 全用」同口径。
-			if len(active) > 0 && !active[cs.ID] {
-				continue
-			}
-			if strings.TrimSpace(cs.Script) == "" {
-				continue
-			}
-			scripts[cs.Name] = cs.Script
-		}
+		// 只落**启用中**的那些：池里该出现的是用户勾选过的源。
+		// 文件名由 AssignScriptFiles 统一分配：同名的两个源会被错开成两个文件
+		// （2026-12-02 用户报「导入的音源，更新后就消失了」—— 根因是按名字建 map，
+		// 同名后一份覆盖前一份，6 个源只落成 5 个脚本）。
+		files := lxnode.AssignScriptFiles(lxScriptEntries(c))
 		lxDir := filepath.Join(*dataDir, "lx_sources")
-		if err := lxnode.SyncScripts(lxDir, scripts); err != nil {
+		if err := lxnode.SyncScriptFiles(lxDir, files); err != nil {
 			// 落盘失败**不让应用起不来**：洛雪那条路用不了而已，
 			// 其余功能（含 musicdl 那条腿）照常。
 			log.Printf("[LXHOST] 洛雪脚本落盘失败（服务端洛雪将不可用）：%v", err)
 		} else {
-			log.Printf("[LXHOST] 服务端洛雪脚本已同步 %d 个 → %s", len(scripts), lxDir)
+			log.Printf("[LXHOST] 服务端洛雪脚本已同步 %d 个 → %s", len(files), lxDir)
 		}
 		lxn.Apply(lxnode.Config{
 			Enabled: c.LXServerOn(),
@@ -598,27 +592,10 @@ func main() {
 			// 这一处口径，否则和落盘的文件名对不上，宿主会找不到脚本。
 			Scripts: func() []string {
 				c := cfgMgr.Get()
-				// ActiveIDs 兼容老配置（只有 active_source_id 单值）：直接用
-				// ActiveSourceIDs 会让升级用户的洛雪名单突然变空。
-				active := map[string]bool{}
-				for _, id := range c.ActiveIDs() {
-					active[id] = true
-				}
-				names := make([]string, 0, len(c.CustomSources))
-				seen := map[string]bool{}
-				for _, cs := range c.CustomSources {
-					if len(active) > 0 && !active[cs.ID] {
-						continue
-					}
-					if strings.TrimSpace(cs.Script) == "" || strings.TrimSpace(cs.Name) == "" {
-						continue
-					}
-					file := lxnode.ScriptFileName(cs.Name)
-					if seen[file] {
-						continue
-					}
-					seen[file] = true
-					names = append(names, file)
+				files := lxnode.AssignScriptFiles(lxScriptEntries(c))
+				names := make([]string, 0, len(files))
+				for _, f := range files {
+					names = append(names, f.File)
 				}
 				return names
 			},
@@ -761,6 +738,76 @@ func main() {
 		ic.StartDailyPrebuild()
 	}
 
+	// 每日测速重排（2026-12-02，缺省开）：每天 DailyTopHour 点把启用池按最近
+	// DailyTopDays 天的成功率重写成前 DailyTopLimit 个（池顺序即取链优先级）。
+	// 没有样本时它什么都不做 —— 不会因为「今天没测过」把用户的池清空。
+	stopDailyRank := sourcesMgr.StartDailyRank(sources.DailyRankOptions{
+		Enabled: func() bool { return cfgMgr.Get().DailyTopOn() },
+		TopN:    func() int { return cfgMgr.Get().DailyTopLimit() },
+		Hour:    func() int { return cfgMgr.Get().DailyTopHour() },
+		Days:    func() int { return cfgMgr.Get().DailyTopDays() },
+	})
+
+	// 服务端自动测速（2026-12-06 用户：「前面说的自动测试，后段不能测试吗？
+	// 页面不可能一直挂着啊」）。v2.41.0 的巡检定时器活在音源页里，关掉标签页就停，
+	// 成绩单于是停在最后一次开页那天 —— 每日重排读的还是那个旧桶，池子永远不动。
+	// 洛雪宿主本来就跑在本进程里（lxn），取链根本不需要浏览器，所以搬过来：
+	// 每 AutoProbeEvery 小时按脚本逐个源取一次 128k 直链，结果记进同一本账。
+	stopAutoProbe := sourcesMgr.StartAutoProbe(sources.AutoProbeOptions{
+		Enabled: func() bool { return cfgMgr.Get().AutoProbeOn() },
+		Every: func() time.Duration {
+			return time.Duration(cfgMgr.Get().AutoProbeEvery()) * time.Hour
+		},
+		Targets: func() []sources.ProbeTarget {
+			cfg := cfgMgr.Get()
+			entries := make([]lxnode.ScriptEntry, 0, len(cfg.CustomSources))
+			for _, cs := range cfg.CustomSources {
+				entries = append(entries, lxnode.ScriptEntry{ID: cs.ID, Name: cs.Name, Body: cs.Script})
+			}
+			// 文件名必须与落盘 / 取链白名单同一套规则（AssignScriptFiles）：
+			// 猜错文件名 = 测一个宿主里不存在的脚本，全绿变全红。
+			files := make(map[string]string, len(entries))
+			for _, f := range lxnode.AssignScriptFiles(entries) {
+				files[f.ID] = f.File
+			}
+			// 只测**宿主里真有脚本**的源。宿主目录是「启用池专用」的（applyLXHost
+			// 只落池里的那些），池外的源在宿主里没有文件，探它只会得到
+			// 「选中的洛雪音源在宿主里不存在」—— 那会把 14 个源全记成 0 分，
+			// 等于用服务端成绩把排名锁死在池内。池外的源仍由页面巡检记分。
+			lxDir := filepath.Join(*dataDir, "lx_sources")
+			byID := make(map[string]config.CustomSource, len(cfg.CustomSources))
+			for _, cs := range cfg.CustomSources {
+				byID[cs.ID] = cs
+			}
+			// 池内的先测：一轮跑到一半被打断时，先保住「正在用的这几个」的成绩。
+			out := make([]sources.ProbeTarget, 0, len(cfg.CustomSources))
+			seen := make(map[string]bool, len(cfg.CustomSources))
+			add := func(id string) {
+				cs, ok := byID[id]
+				if !ok || seen[id] {
+					return
+				}
+				file := files[id]
+				if file == "" {
+					return // 空脚本：没落进宿主
+				}
+				if _, err := os.Stat(filepath.Join(lxDir, file)); err != nil {
+					return // 池外：宿主里没有这个脚本，测不了
+				}
+				seen[id] = true
+				out = append(out, sources.ProbeTarget{ID: id, Name: cs.Name, Script: file})
+			}
+			for _, id := range cfg.ActiveIDs() {
+				add(id)
+			}
+			for _, cs := range cfg.CustomSources {
+				add(cs.ID)
+			}
+			return out
+		},
+		Resolver: lxn,
+	})
+
 	serveErr := make(chan error, 1)
 	go func() {
 		log.Printf("[READY] Server running and listening on http://0.0.0.0:%d", *port)
@@ -817,6 +864,11 @@ func main() {
 		ic.CloseDailyPrebuild()
 		ic.CloseTee()
 	}
+	// 每日重排的定时器与测速账本：停掉并落盘（账本平时是节流写的，
+	// 最后几秒的上报还在内存里）。
+	stopDailyRank()
+	stopAutoProbe()
+	probeStats.Flush()
 
 	// 先还 socket，再关 HTTP。
 	//
@@ -850,4 +902,28 @@ func main() {
 			log.Printf("[GATEWAY] 删除 socket 失败：%v", err)
 		}
 	}
+}
+
+// lxScriptEntries 把「启用中的洛雪源」整理成落盘条目（顺序 = 池顺序）。
+//
+// 落盘（applyLXHost）、前端脚本名单（LxSourceNames）、下载取链白名单（Scripts）
+// 三处必须用**同一份**条目，否则文件名对不上 —— 见 lxnode.AssignScriptFiles。
+// 放在包级而不是闭包里：LxSourceNames 在 main() 里定义得更早，闭包无法前向引用。
+func lxScriptEntries(c config.AppConfig) []lxnode.ScriptEntry {
+	active := map[string]bool{}
+	for _, id := range c.ActiveIDs() {
+		active[id] = true
+	}
+	entries := make([]lxnode.ScriptEntry, 0, len(c.CustomSources))
+	for _, cs := range c.CustomSources {
+		// active 为空（老配置没这个字段）时全算选中 —— 与「没设置过 = 全用」同口径。
+		if len(active) > 0 && !active[cs.ID] {
+			continue
+		}
+		if strings.TrimSpace(cs.Script) == "" || strings.TrimSpace(cs.Name) == "" {
+			continue
+		}
+		entries = append(entries, lxnode.ScriptEntry{ID: cs.ID, Name: cs.Name, Body: cs.Script})
+	}
+	return entries
 }

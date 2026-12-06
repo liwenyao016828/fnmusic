@@ -238,3 +238,54 @@ func TestRankedSourcesFastReturnsNilWhenNothingMatches(t *testing.T) {
 		t.Fatalf("没有同版录音时应返回空，得到 %+v", got)
 	}
 }
+
+func TestSameRecordingCandidatesWaitsForSlowSource(t *testing.T) {
+	h := fastLegHarness(t, "mg", "kw")
+	h.it.searcherCtx = func(ctx context.Context, _ string, platform string, _, _ int) []search.UnifiedSong {
+		if platform == "kw" {
+			// 1.5s 才回 —— 播放的快腿会在这之前就交卷（宽限 1.2s），
+			// 候选列表则要等它，少一条就少一个选择。
+			select {
+			case <-time.After(1500 * time.Millisecond):
+			case <-ctx.Done():
+				return nil
+			}
+			return []search.UnifiedSong{
+				{ID: "kw-2", Songmid: "kw-2", Name: "甲", Singer: "A", Source: "kw", Duration: 200, Quality: "flac"},
+			}
+		}
+		return []search.UnifiedSong{
+			{ID: "mg-1", Songmid: "mg-1", Name: "甲", Singer: "A", Source: "mg", Duration: 200, Quality: "320k"},
+		}
+	}
+
+	start := time.Now()
+	got := h.it.SameRecordingCandidates(context.Background(), "甲", "A", 200)
+	elapsed := time.Since(start)
+
+	if len(got) != 2 {
+		t.Fatalf("慢源的候选也要收进来，得到 %d 条：%+v", len(got), got)
+	}
+	if elapsed < 1400*time.Millisecond {
+		t.Errorf("等了 %v 就返回 —— 慢源还没回来，候选列表会缺行", elapsed)
+	}
+	// 单源预算 5s 是上限：再慢的源也不能把列表拖到十几秒。
+	if elapsed > 6*time.Second {
+		t.Errorf("耗时 %v 超出单源预算，候选列表太慢", elapsed)
+	}
+}
+
+func TestSameRecordingCandidatesIgnoresEmptyTitle(t *testing.T) {
+	h := fastLegHarness(t, "mg")
+	called := false
+	h.it.searcherCtx = func(context.Context, string, string, int, int) []search.UnifiedSong {
+		called = true
+		return nil
+	}
+	if got := h.it.SameRecordingCandidates(context.Background(), "  ", "A", 200); got != nil {
+		t.Fatalf("歌名为空时不该返回候选：%+v", got)
+	}
+	if called {
+		t.Error("歌名为空时不该发出搜索")
+	}
+}

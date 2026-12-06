@@ -6,10 +6,12 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"fn-lx-player/pkg/applog"
 	"fn-lx-player/pkg/config"
+	"fn-lx-player/pkg/lxnode"
 	"fn-lx-player/pkg/security"
 )
 
@@ -29,10 +31,31 @@ type SourceItem struct {
 	IsPreset    bool   `json:"is_preset"`
 	Status      string `json:"status"`
 	Size        int64  `json:"size"`
+	// ScriptFile 是宿主实际落盘的洛雪脚本文件名（如 `全豆要.js`）。
+	// 「失败任务指定只走某个音源」要的就是这个字符串：界面显示音源名字，
+	// 后端 pin_script 收的却是文件名（同名源会带 id 尾号），让服务端按同一套
+	// AssignScriptFiles 规则算好，前端就不必自己实现一遍尾号规则。
+	ScriptFile string `json:"script_file,omitempty"`
 }
 
 type Manager struct {
 	cfgMgr *config.ConfigManager
+
+	// ── 每日测速统计与重排（2026-12-02）──
+	// rankMu 同时保护下面三个字段：账本是**被替换**进去的（AttachProbeStats），
+	// 统计接口可能在重排的同一毫秒被调用。
+	rankMu      sync.Mutex
+	stats       *ProbeStats
+	lastRankDay string // 已经重排过的日期（yyyy-mm-dd），同一天不重复动手
+
+	// ── 服务端自动测速（2026-12-06）──
+	// probeMu 保护下面四个字段：后台循环在写，/api/sources/probe/stats 在读。
+	probeMu       sync.Mutex
+	probing       bool
+	lastProbeAt   time.Time
+	lastProbeOK   int
+	lastProbeFail int
+	lastProbeErr  string
 }
 
 func NewManager(cfgMgr *config.ConfigManager, _ interface{}, _ string) *Manager {
@@ -85,6 +108,23 @@ func (m *Manager) HandleListSources(w http.ResponseWriter, r *http.Request) {
 	}
 
 	activeIDs := cfg.ActiveIDs()
+
+	// 同一套 AssignScriptFiles 规则（落盘 / 前端名单 / 下载白名单）在这里复用：
+	// 给下拉框的每一项带上宿主实际文件名，避免「同名源带 id 尾号」时前端猜错。
+	entries := make([]lxnode.ScriptEntry, 0, len(cfg.CustomSources))
+	for _, cs := range cfg.CustomSources {
+		entries = append(entries, lxnode.ScriptEntry{ID: cs.ID, Name: cs.Name, Body: cs.Script})
+	}
+	filesByID := map[string]string{}
+	for _, f := range lxnode.AssignScriptFiles(entries) {
+		filesByID[f.ID] = f.File
+	}
+	for i := range allSources {
+		if f, ok := filesByID[allSources[i].ID]; ok {
+			allSources[i].ScriptFile = f
+		}
+	}
+
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
 		"code":              200,
 		"message":           "ok",
