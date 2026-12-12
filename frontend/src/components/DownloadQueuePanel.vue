@@ -139,6 +139,12 @@
       -->
     </div>
 
+  <div v-if="resumeConfirm" role="alert" class="mx-4 mb-2 flex shrink-0 flex-wrap items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+    <span class="min-w-0 flex-1">将当前队列快照中可识别的已停止 / 单项已暂停任务重新排队，并打开本页生产者闸门。整队暂停或订阅自身已停用时，自动补下载仍不会运行。</span>
+    <button type="button" class="ys-press rounded-lg bg-amber-700 px-3 py-1.5 font-medium text-white" @click="confirmResumeStopped">确认全部恢复</button>
+    <button type="button" class="ys-press rounded-lg px-3 py-1.5 font-medium hover:bg-amber-100" @click="resumeConfirm = false">取消</button>
+  </div>
+
   <!--
     后台能力提示（2026-10-26 用户：「后台下载组件是不是多余了」后合并进来）。
 
@@ -198,6 +204,7 @@
     class="download-task-list min-h-0 flex-1 space-y-2 overflow-y-auto bg-[var(--ys-surface-sunken)] p-3 sm:p-4"
     :class="bounded ? 'ys-queue-list' : ''"
     :style="bounded ? listStyle : null"
+    data-hl-group="dl"
   >
     <!--
       按序号快速勾选（2026-10-23 用户：「多选框上方增加多选功能，比如输入 100 就是 0-100，
@@ -265,6 +272,7 @@
     <div
       v-for="(task, rowIndex) in pagedTasks"
       :key="task.id"
+      :data-hl="hlAttr('dl', task._backendId || task.id)"
       :class="[
         'download-task rounded-[14px] border px-3 py-3 transition-colors select-none cursor-pointer',
         selected.has(task.id)
@@ -359,6 +367,22 @@
             </span>
 
             <!--
+              已被新版替换（请求 #3）：同一首歌 / 同一个落盘文件后来又被成功下了一份
+              （重新下载、换源、音质升级都算）。它当年确实成功了，只是盘上现在躺的是
+              更新的那份 —— 混在「已完成」里会让人以为盘上是这个版本。
+              时刻是替换**发生**的那一刻（较晚那条成功任务的 updatedAt），不是提交时间。
+              判定与时刻都来自 services/downloadTimeline.js，见 downloadManager 的 applyReplaced。
+            -->
+            <span
+              v-else-if="task.status === 'replaced'"
+              class="rounded-full px-2 py-0.5 bg-[var(--ys-surface-sunken)] text-gray-500 flex items-center gap-1"
+              title="这条下成功了，但盘上已经是同一首歌更新的版本（重新下载 / 换源 / 音质升级）—— 文件没有被删，是被新版覆盖了"
+            >
+              <Check class="w-3 h-3 text-gray-400" />
+              <span>已被新版替换</span>
+            </span>
+
+            <!--
               下载失败：徽标给一句 4~6 字的结论（平台无此档 / 洛雪宿主未开 / 写盘失败…），
               具体原因链在下面单独一行摊开 —— 以前只把整串塞进 title 悬停，
               用户根本看不到（issue #10 原话「个别下载任务成功，歌单全部失败，这是废了吗」）。
@@ -391,6 +415,28 @@
               class="rounded-full bg-[var(--ys-surface-hover)] px-2 py-0.5 text-[var(--ys-text-muted)]"
               :title="`原歌曲平台：${platformName(task.song.source || task.platform)}`"
             >{{ platformName(task.song.source || task.platform) }}</span>
+            <!--
+              每行自己的「什么时候成的 / 什么时候失败的」（请求 #3）。
+              权威时刻是后端 updatedAt（终态时 = 结束时刻），不是提交时间 addedAt ——
+              失败任务以前只有提交时间可看，界面写「11:00 前」其实是在说提交时刻。
+              拿不到 updatedAt 时标「约」，不假装精确。被替换的行额外说清替换发生在多久前。
+            -->
+            <div v-if="taskAgeText(task) || task.status === 'replaced'" class="mt-1 flex flex-wrap items-center gap-1.5">
+              <span
+                v-if="taskAgeText(task)"
+                class="download-task__pill tabular-nums"
+                :class="task.status === 'failed' ? 'download-task__pill--fail' : ''"
+                :title="taskTimeTitle(task)"
+              >
+                <Clock class="h-3 w-3 shrink-0" :stroke-width="1.8" />
+                {{ taskAgeText(task) }}
+              </span>
+              <span
+                v-if="task.status === 'replaced' && taskReplacementAgeText(task)"
+                class="download-task__pill tabular-nums"
+                :title="task.replacedBy ? `新版本任务：${task.replacedBy}` : ''"
+              >{{ taskReplacementAgeText(task) }}</span>
+            </div>
           </div>
         </div>
       </div>
@@ -558,9 +604,9 @@
           <RotateCw class="h-4 w-4" />
         </button>
 
-        <!-- 已完成：用当前默认音质再下一次 -->
+        <!-- 已完成（含已被替换的那条）：用当前默认音质再下一次 -->
         <button
-          v-if="task.status === 'success'"
+          v-if="task.status === 'success' || task.status === 'replaced'"
           @click.stop="downloadManager.redownloadTasksByIds([task.id])"
           class="download-task__button bg-rose-50 text-rose-700 hover:bg-rose-100"
           title="重新下载（用当前默认音质再入队一次）"
@@ -569,9 +615,9 @@
           <RotateCw class="h-4 w-4" />
         </button>
 
-        <!-- 移除记录按钮 (已完成 / 失败 / 已停止) -->
+        <!-- 移除记录按钮 (已完成 / 已被替换 / 失败 / 已停止) -->
         <button
-          v-if="task.status === 'success' || task.status === 'failed' || task.status === 'stopped'"
+          v-if="task.status === 'success' || task.status === 'replaced' || task.status === 'failed' || task.status === 'stopped'"
           @click.stop="downloadManager.removeTask(task.id)"
           class="download-task__button download-task__button--neutral"
           title="移除记录"
@@ -618,6 +664,57 @@
       · 每次状态文案变化才重新弹出并重新计时（见 script 里 watch statusToast）；
       · 带跳转按钮时把倒计时暂停——用户正要点的东西不能自己消失。
   -->
+  <!--
+    ══ 最近动态：紧凑的一行概况（请求 #3）══
+
+    只回答三个问题，多一个字都不放：
+      · 最近一次成功 / 失败是多久前（含「就在刚刚」）；
+      · 失败的那几次里有没有还没处理的；
+      · 有没有替换发生（同一首歌被新版换掉，或后台音质补强把有损换成无损）。
+
+    数据来源：**本页已有的队列任务**（downloadManager.tasks），外加一次可选的
+    `auto-download/records` 读取（只为拿到 trigger=upgrade 的后台音质补强记录，
+    好把「替换」讲得准确）。读失败就静默降级，不阻塞队列 ——
+    计算规则全在 services/downloadTimeline.js，本组件只负责挑词与配色。
+
+    就这么一行：三段之间只用换行隔开，不再加卡片、不加折叠、不加图标堆叠 ——
+    页面上方已经有一排指标卡（全部 / 进行中 / 已暂停 / 失败），这一行只补它们
+    说不了的「多久前」，多一个像素都会变成第四块仪表盘。
+
+    放列表上方而不是底部：底部已经有那条会自己收起的 statusToast（讲「下载中 N」），
+    两者挨着会互相抢。概况是「翻页时一直想看的信息」，属于贴列表头部的常驻小字。
+
+    时刻一律是**结束时刻**（后端 updatedAt 终态时即结束时刻；自动记录的 at 本来就是
+    动作结束那一刻），不是提交时间 —— 请求 #3 的硬要求。
+  -->
+  <div
+    v-if="overviewParts.length"
+    class="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-[var(--ys-border)] bg-white px-3 py-1.5 text-[11px] text-[var(--ys-text-muted)] sm:px-4"
+    aria-live="polite"
+  >
+    <span class="inline-flex items-center gap-1 font-medium text-[var(--ys-text)]">
+      <Clock class="h-3 w-3 shrink-0 text-[var(--ys-text-aux)]" :stroke-width="1.9" />
+      最近动态
+    </span>
+    <!--
+      有 act 的段可以点（目前只有「失败」）：点一下把下面的筛选切过去，
+      概况从「通知」变成「入口」，不至于让用户对着一个数字干瞪眼。
+    -->
+    <component
+      :is="part.act ? 'button' : 'span'"
+      v-for="part in overviewParts"
+      :key="part.key"
+      :type="part.act ? 'button' : undefined"
+      class="inline-flex min-w-0 items-center gap-1 tabular-nums"
+      :class="[part.tone || '', part.act ? 'ys-press rounded-[4px] hover:underline' : '']"
+      :title="part.title || ''"
+      @click="part.act ? (currentFilter = part.act) : undefined"
+    >
+      <span v-if="part.dot" class="h-1.5 w-1.5 shrink-0 rounded-full" :class="part.dot"></span>
+      <span class="truncate">{{ part.text }}</span>
+    </component>
+  </div>
+
   <Transition
     enter-active-class="transition duration-200 ease-out"
     enter-from-class="translate-y-2 opacity-0"
@@ -669,21 +766,29 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onUnmounted, watch, onBeforeUnmount } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch, onBeforeUnmount, nextTick } from 'vue'
 import { downloadManager } from '../services/downloadManager'
 import { platformName } from '../services/libraryFields'
 import SelectField from './SelectField.vue'
 import { backendDownload } from '../services/backendDownload.js'
 import { sourceCooling, coolingSourceLabel } from '../services/sourceCooling.js'
 import { navigateTo } from '../services/navBus'
+import { hlAttr, pendingHighlight } from '../services/rowHighlight.js'
 import RangeSelectBar from './RangeSelectBar.vue'
 import { pickByIndexes } from '../services/rangeSelect'
 import { explainFailure } from '../services/failureBadge'
+import {
+  terminalTime,
+  terminalAgeText,
+  replacementAgeText,
+  upgradeReplacements,
+} from '../services/downloadTimeline.js'
+import { fmtLocalDateTime, fmtRelativeTime } from '../services/logTime.js'
 import { loadPref, savePref } from '../services/prefs'
 import { displayPage, normalizePageSize, clampPage } from '../services/displayPaging'
 import ListPager from './ListPager.vue'
 import { ok as notifyOk, warn as notifyWarn } from '../services/feedback'
-import { SourcesAPI } from '../api/client'
+import { SourcesAPI, AutoDownloadAPI } from '../api/client'
 import {
   X, RotateCw, Trash2, Check, Folder,
   AlertCircle, Loader2, Music2, Clock, Pause, PlayCircle, Square,
@@ -766,14 +871,13 @@ function scheduleFit() {
 }
 
 onMounted(() => {
-  if (!props.bounded) return
   // 首帧量一次（等布局稳定），之后窗口尺寸 / 内容高度变化都重算。
   requestAnimationFrame(() => {
     fitList()
     window.addEventListener('resize', scheduleFit)
-    if (typeof ResizeObserver !== 'undefined') {
+    if (props.bounded && typeof ResizeObserver !== 'undefined') {
       listObserver = new ResizeObserver(scheduleFit)
-      if (document.body) listObserver.observe(document.body)
+      if (listEl.value?.parentElement) listObserver.observe(listEl.value.parentElement)
     }
   })
 })
@@ -783,8 +887,6 @@ onBeforeUnmount(() => {
   listObserver?.disconnect()
   listObserver = null
 })
-watch(() => [page.value, pageSize.value, props.bounded], scheduleFit)
-
 const DOWNLOAD_PAGE_SIZES = [12, 24, 48, 96]
 const coolingCount = computed(() => sourceCooling.cooling.value.length)
 const coolSoonest = sourceCooling.soonestSec
@@ -868,8 +970,11 @@ function onToggleQueue() {
  * 判定标准不变：这些动作**不需要先勾选**、也不是此刻正在发生的事。
  * 数量为 0 时禁用而不是隐藏 —— 按钮位置固定，用户才不会觉得「少了一项」。
  */
+const resumeConfirm = ref(false)
+watch(() => [page.value, pageSize.value, props.bounded, resumeConfirm.value], scheduleFit)
+
 const queueActions = computed(() => [
-  { id: 'resumeStopped', label: '全部恢复', short: '恢复', icon: RotateCw, disabled: stoppedCount.value === 0, hint: `继续 ${stoppedCount.value} 首已停止的任务（重新排队）` },
+  { id: 'resumeStopped', label: '全部恢复', short: '恢复', icon: RotateCw, disabled: stoppedCount.value + downloadManager.pausedCount.value === 0, hint: '重新排队已停止和已暂停任务，并打开生产者闸门' },
   {
     id: 'retryFailed',
     short: '重试',
@@ -926,9 +1031,7 @@ const queueActions = computed(() => [
 async function onQueueMenu(key) {
   try {
     if (key === 'resumeStopped') {
-      const n = await downloadManager.resumeStopped()
-      if (n > 0) notifyOk(`已恢复 ${n} 首重新排队`)
-      else notifyWarn('没有可恢复的任务（已结束的请用「重新下载」）')
+      resumeConfirm.value = true
     } else if (key === 'retryFailed') {
       // Issue #8：用户在问「一键重试好了吗」—— 所以这里必须把结果说清楚，
       // 包括「几首里重试了几首、剩下的为什么没动」，不能只丢一句「已重试 N 首」。
@@ -953,6 +1056,17 @@ async function onQueueMenu(key) {
     } else if (key === 'clearRecords') {
       await clearAllRecords()
     }
+  } catch (e) {
+    notifyWarn(`操作失败：${e?.userMessage || e?.message || '后台没有响应'}`)
+  }
+}
+
+async function confirmResumeStopped() {
+  resumeConfirm.value = false
+  try {
+    const n = await downloadManager.resumeStopped()
+    if (n > 0) notifyOk(`已恢复 ${n} 首重新排队`)
+    else notifyWarn('没有可恢复的任务，生产者闸门已打开')
   } catch (e) {
     notifyWarn(`操作失败：${e?.userMessage || e?.message || '后台没有响应'}`)
   }
@@ -1003,12 +1117,196 @@ function onTaskQualityPick(task, quality) {
 // 只能一首一首点右侧小按钮，「全选」在那些筛选下永远是灰的（Issue #4）。现在所有行都能勾，
 // 批量条按选中行的实际状态给出「暂停选中 / 继续 / 停止选中 / 删除记录」。
 function isTerminal(status) {
-  return status === 'success' || status === 'failed' || status === 'stopped'
+  // replaced 也在这里：它(#3) 是「当年成功了、盘上现在是更新的版本」，记录同样可以清。
+  return status === 'success' || status === 'replaced' || status === 'failed' || status === 'stopped'
 }
 
 /** 还没结束的行（排队 / 下载中 / 已暂停）—— 它们能批量暂停、停止。 */
 function isActive(status) {
   return status === 'pending' || status === 'downloading' || status === 'paused'
+}
+
+/* ══════════════════════════════════════════════════════════════════════
+ * 请求 #3：时间一律讲「多久以前」，不讲提交时间。
+ * ══════════════════════════════════════════════════════════════════════ */
+
+/**
+ * 「现在」的响应式刻度。
+ *
+ * 相对时间不是静态值：页面开着不动，「3 分钟前」十分钟后还会显示 3 分钟前 ——
+ * 那是骗人的。所以每 10 秒推进一次 now，computed 依赖它自然重算。
+ *
+ * 为什么是 10 秒而不是 1 秒：文案最细只到「刚刚」（一分钟内都算刚刚），
+ * 再密就只是空转；10 秒足够让「刚刚 → 1 分钟前」在十几秒内出现。
+ * 只在页面可见时才走（见 startClock），后台标签页不烧 CPU。
+ */
+const nowTick = ref(Date.now())
+let nowTimer = 0
+
+function startClock() {
+  if (nowTimer) return // 已经在走，别叠第二个定时器
+  nowTimer = setInterval(() => {
+    if (document.visibilityState === 'hidden') return
+    nowTick.value = Date.now()
+  }, 10 * 1000)
+}
+function onVisibilityChange() {
+  if (document.visibilityState !== 'hidden') nowTick.value = Date.now()
+}
+onMounted(() => {
+  startClock()
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  loadReplacementApprox()
+})
+onBeforeUnmount(() => {
+  clearInterval(nowTimer)
+  nowTimer = 0
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+})
+
+/** 精确时刻的唯一写法：与日志页共用 logTime 的格式化，好互相核对。 */
+function exactTime(ms) {
+  return fmtLocalDateTime(ms) || new Date(ms).toLocaleString('zh-CN')
+}
+
+/** 单行任务的时间小字：`成功 3 分钟前`。只对终态任务有话说。 */
+function taskAgeText(task) {
+  return terminalAgeText(task, { now: nowTick.value }) || ''
+}
+/** 同一份数据的长表：`成功于 2026-12-11 20:48:31（约 3 分钟前）`。 */
+function taskTimeTitle(task) {
+  const t = terminalTime(task, { now: nowTick.value })
+  if (!t) return ''
+  const rel = terminalAgeText(task, { now: nowTick.value }) || ''
+  const label = { success: '成功', failed: '失败', stopped: '已停止', replaced: '已替换' }[t.status] || ''
+  // 时刻本身走 logTime 的同一套格式化：列表与活动页读到的时间必须长得一样，才好对账。
+  const exact = exactTime(t.at)
+  return `${label}于 ${exact}${rel ? `（${rel}）` : ''}`
+}
+/** 被替换的任务：`已被新版替换 · 5 分钟前`（未知时只说被替换，不编时刻）。 */
+function taskReplacementAgeText(task) {
+  if (task.status !== 'replaced') return ''
+  const rep = { at: task.replacedAt || task.endedAt || 0 }
+  return replacementAgeText(rep, { now: nowTick.value }) || '已被新版替换'
+}
+
+/**
+ * 替换常量（来自自动下载记录，可选）。
+ *
+ * 为什么要在队列页顺带读一次 `auto-download/records`：任务的 replacedAt 只知道
+ * 「这首歌什么时候被系统换成新版」，但**换成了什么、是不是后台音质补强**只有
+ * 那条自动下载记录知道（trigger=upgrade）。读到了就能说人话，读不到就退化成
+ * 「已被新版替换」，绝不因为一个附加信息挂了整个页面 —— 所以全包在 try 里。
+ *
+ * 一次就够：这是「最近动态」的旁注，不需要跟着队列轮询一起刷。
+ */
+const replacementApprox = ref(null)
+/** 正在读 / 已读过：避免面板一挂重复打请求（同一个组件实例只问一次后端）。 */
+let replacementApproxPending = null
+function loadReplacementApprox() {
+  if (replacementApproxPending) return replacementApproxPending
+  replacementApproxPending = (async () => {
+    try {
+      // 接口回的是 `{ list: [...] }`（见 DownloadHub.loadAutoDownload），
+      // 这里对三种形状都容错：数组 / {list} / {data:{list}}。
+      const res = await AutoDownloadAPI.records(120)
+      const list = Array.isArray(res) ? res : (res?.list || res?.data?.list || [])
+      replacementApprox.value = list.length
+        ? upgradeReplacements(list, { now: Date.now() })
+        : null
+    } catch {
+      // 后端版本没有这个接口 / 断网 / 被网关拦：都只是少了「替换」这一段的精确出处，
+      // 队列本身照常。所以**不冒错误 toast**，静默退化成「已被新版替换」。
+      replacementApprox.value = null
+    }
+    return replacementApprox.value
+  })()
+  return replacementApproxPending
+}
+
+/**
+ * 「最近动态」这一行由哪几段组成 —— 每段都必须**信息独立**，多一段都是噪音。
+ *
+ * 顺序按「用户此刻最想知道」排：成功 / 失败在最前（那是这一屏的主体），
+ * 替换放后面（它是补充说明，不是主事件）。
+ * 一段都凑不出来时整行不渲染（v-if 在模板上）—— 空队列的页面挂一行
+ * 「最近动态：暂无」纯属占地方。
+ */
+const overviewParts = computed(() => {
+  const now = nowTick.value
+  const list = downloadManager.tasks.value
+  const parts = []
+  const succeeded = list.filter(t => t.status === 'success')
+  const failed = list.filter(t => t.status === 'failed')
+  const replacedOnly = list.filter(t => t.status === 'replaced')
+
+  // 成功：讲「最近一次成功」+ 累计条数。成功不需要催促，所以只用中性墨色 + 绿点。
+  if (succeeded.length) {
+    const newest = newestTerminal(succeeded, now)
+    parts.push({
+      key: 'success',
+      dot: 'bg-emerald-500',
+      tone: 'text-emerald-700',
+      text: newest ? `最近一次成功 ${newest.age}（共 ${succeeded.length}）` : `成功 ${succeeded.length} 首`,
+      title: newest?.at ? `最近成功于 ${exactTime(newest.at)}` : '',
+    })
+  }
+
+  // 失败：讲最近一次失败是「多久前」+ 还压着几条待处理。红色圆点 + 红字只给这一段：
+  // 它是这一行里唯一一个「需要你现在做点什么」的信息，颜色留给它才有效。
+  if (failed.length) {
+    const newest = newestTerminal(failed, now)
+    parts.push({
+      key: 'failed',
+      act: 'failed',
+      dot: 'bg-red-500',
+      tone: 'text-red-700',
+      text: newest ? `最近一次失败 ${newest.age}（未处理 ${failed.length}）` : `失败 ${failed.length} 首`,
+      // 失败点一下直接筛到失败那批：概况行是给人「看一眼就动手」的，
+      // 只报数字不给入口，用户还得自己去上面的筛选条里再点一次。
+      title: newest?.at ? `最近失败于 ${exactTime(newest.at)} · 点击只看失败` : '点击只看失败',
+    })
+  }
+
+  // 替换：队列里被换上更好版本的任务 + 自动下载里 trigger=upgrade 的补强记录。
+  // 两者常常是同一批事（后台补强 → 队列里那条成功任务被标为 replaced），
+  // 所以只取较大的那个数报一次，不重复念。
+  const approx = replacementApprox.value
+  // 自动记录读得慢（或者根本没读）时，本地被替换的任务先顶上：宁可先说「替换 1 首」，
+  // 也不要等一次网络往返回来才出现这一行。
+  const replacedCount = Math.max(replacedOnly.length, approx?.count || 0)
+  if (replacedCount > 0) {
+    const newestQueue = newestTerminal(replacedOnly, now, t => t.replacedAt || t.endedAt)
+    // 取「最近的一次替换」：本地队列和自动记录各给一个最近时刻，谁更近用谁。
+    const lastAt = Math.max(newestQueue?.at || 0, approx?.lastAt || 0)
+    const lastAge = lastAt ? Math.max(0, Math.round((now - lastAt) / 1000)) : Infinity
+    parts.push({
+      key: 'replaced',
+      dot: 'bg-sky-500',
+      tone: 'text-sky-700',
+      text: Number.isFinite(lastAge)
+        ? `最近一次替换 ${fmtRelativeTime(now - lastAge * 1000, now)}（共 ${replacedCount}）`
+        : `已替换 ${replacedCount} 首`,
+      title: '同一首歌后来下载到了更好的音质或更新的版本，盘上已换成新的一份',
+    })
+  }
+
+  return parts
+})
+
+/** 在一批终态任务里找结束得最晚的那条，并算好它的相对年龄（秒）。 */
+function newestTerminal(tasks, now, pickAt) {
+  let best = null
+  for (const t of tasks) {
+    const at = pickAt ? pickAt(t) : (terminalTime(t, { now })?.at || 0)
+    if (!at) continue
+    if (!best || at > best.at) best = { at }
+  }
+  if (!best) return null
+  const ageSec = Math.max(0, Math.round((now - best.at) / 1000))
+  // 相对文案走 logTime 的共享 helper（一分钟内统一说「刚刚」），
+  // 与任务行、自动记录页同一口径，同一件事不会在三个地方三种写法。
+  return { at: best.at, ageSec, age: fmtRelativeTime(best.at, now) }
 }
 
 /** 勾选的 id。用 Set 而不是数组：勾/取消是 O(1)，且天然去重。 */
@@ -1254,7 +1552,7 @@ const statusSummary = computed(() => {
   const tasks = downloadManager.tasks.value
   const active = tasks.filter(t => t.status === 'pending' || t.status === 'downloading').length
   const failed = tasks.filter(t => t.status === 'failed').length
-  const done = tasks.filter(t => t.status === 'success').length
+  const done = tasks.filter(t => t.status === 'success' || t.status === 'replaced').length
   const parts = []
   if (active) parts.push(`下载中 ${active}`)
   if (failed) parts.push(`失败 ${failed}`)
@@ -1360,6 +1658,7 @@ const filterTabs = computed(() => [
   { id: 'downloading', name: '下载中', short: '下载', count: downloadManager.activeCount.value },
   { id: 'paused', name: '已暂停', short: '暂停', count: downloadManager.pausedCount.value },
   { id: 'stopped', name: '已停止', short: '停止', count: stoppedCount.value },
+  // 已完成 = 成功 + 已被替换（downloadManager.completedCount 的口径，见那里的注释）
   { id: 'completed', name: '已完成', short: '完成', count: downloadManager.completedCount.value },
   { id: 'failed', name: '失败', short: '失败', count: downloadManager.failedCount.value },
 ])
@@ -1395,7 +1694,7 @@ function dedupeBySong(list) {
     if (!hit) {
       seen.set(key, { task: t, dup: 0 })
     } else {
-      // list 已按 addedAt 倒序，第一条就是最新的一条
+      // list 已按更新时间倒序，第一条就是最近更新的一条
       hit.dup += 1
     }
   }
@@ -1467,6 +1766,11 @@ function etaText(task) {
 
 const filteredTasks = computed(() => {
   const list = downloadManager.tasks.value
+  // downloadManager 的展示对象尚未暴露 updatedAt，按同一 clientId 对照后台快照。
+  const updatedAtById = new Map(backendDownload.items.value.map(item => {
+    const time = Number(item.updatedAt) || 0
+    return [item.clientId || item.id, time && time < 1e12 ? time * 1000 : time]
+  }))
   // 2026-11-26 用户口径：「按下载顺序排列——正在下载的排在最前，下一首待下载的
   // 紧随其后，其余按顺序依次排列。」
   //
@@ -1476,7 +1780,8 @@ const filteredTasks = computed(() => {
   //   这些已经不在执行序列里了，按完成时间/加入时间倒序，新的在上）。
   // queue_pos 由后端 List() 现算，前端不猜 —— 猜错就会出现「显示下一个是 A，
   // 实际先下 B」。
-  const RANK = { downloading: 0, pending: 1, paused: 2, stopped: 3, failed: 4, success: 5 }
+  // replaced 与 success/failed/stopped 同为终态：它也是「已经结束了的那批」之一。
+  const RANK = { downloading: 0, pending: 1, paused: 2, stopped: 3, failed: 3, success: 3, replaced: 3 }
   const order = list.map((t, i) => ({ t, i }))
     .sort((a, b) => {
       const ra = RANK[a.t.status] ?? 9
@@ -1493,9 +1798,9 @@ const filteredTasks = computed(() => {
         const db = b.t.addedAt || 0
         if (da !== db) return da - db
       } else {
-        // 终态与暂停：新的在上（沿用旧口径，用户习惯了「刚失败的就在上面」）。
-        const da = a.t.addedAt || 0
-        const db = b.t.addedAt || 0
+        // 暂停按加入时间，终态按更新时间，旧数据回退加入时间。
+        const da = (ra === 3 ? updatedAtById.get(a.t.id) : 0) || a.t.addedAt || 0
+        const db = (rb === 3 ? updatedAtById.get(b.t.id) : 0) || b.t.addedAt || 0
         if (da !== db) return db - da
       }
       return a.i - b.i
@@ -1511,7 +1816,8 @@ const filteredTasks = computed(() => {
     return order.filter(t => t.status === 'stopped')
   }
   if (currentFilter.value === 'completed') {
-    return order.filter(t => t.status === 'success')
+    // 已被替换的也算「已完成」：它确实下成功了，只是盘上后来是更新的版本（#3）。
+    return order.filter(t => t.status === 'success' || t.status === 'replaced')
   }
   if (currentFilter.value === 'failed') {
     return dedupeBySong(order.filter(t => t.status === 'failed'))
@@ -1539,6 +1845,28 @@ watch(currentFilter, () => {
 
 watch([() => filteredTasks.value.length, pageSize], () => {
   page.value = clampPage(page.value, filteredTasks.value.length, pageSize.value)
+})
+
+/**
+ * 从控制台「近期活动」跳过来时（见 services/rowHighlight.js），先保证**那一条**
+ * 在当前筛选 + 当前页里 —— 否则跳过来只闪一下整块列表，用户会以为没生效。
+ * 筛选挡着就切回「全部」，再翻到它所在的那一页。
+ */
+function revealTaskRow(key) {
+  const same = (t) => String(t._backendId || t.id) === String(key)
+  if (currentFilter.value !== 'all' && !filteredTasks.value.some(same)) currentFilter.value = 'all'
+  nextTick(() => {
+    const idx = filteredTasks.value.findIndex(same)
+    if (idx < 0) return
+    const next = Math.floor(idx / pageSize.value) + 1
+    if (next !== page.value) page.value = clampPage(next, filteredTasks.value.length, pageSize.value)
+  })
+}
+
+watch(() => pendingHighlight.value && pendingHighlight.value.token, () => {
+  const req = pendingHighlight.value
+  if (!req || req.kind !== 'dl' || req.section) return
+  revealTaskRow(req.key)
 })
 </script>
 
@@ -1570,6 +1898,11 @@ watch([() => filteredTasks.value.length, pageSize], () => {
   white-space: nowrap;
 }
 .download-task__pill b { color: var(--ys-text); font-weight: 600; }
+/* 失败那只时间胶囊单独一点色：失败是这一屏里唯一需要「马上被看见」的终态。 */
+.download-task__pill--fail {
+  background: rgba(239, 68, 68, 0.08);
+  color: #b91c1c;
+}
 .download-task__button {
   display: grid;
   width: 34px;

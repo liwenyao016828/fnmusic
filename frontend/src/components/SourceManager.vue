@@ -17,43 +17,11 @@
         <ArrowLeft class="w-3.5 h-3.5" />返回音源管理
       </button>
       <div v-else class="flex gap-2">
-        <button @click="testActiveResolution" :disabled="isTesting || !activeSourceId"
-          class="px-3 py-1.5 rounded-lg bg-[var(--ys-surface-control)] hover:bg-[var(--ys-surface-hover)] text-xs text-gray-600 flex items-center gap-1.5 transition-all disabled:opacity-50"
-          title="对当前激活音源发起一次真实取链测试">
-          <PlayCircle :class="['w-3.5 h-3.5 text-blue-500', isTesting ? 'animate-spin' : '']" />
-          {{ isTesting ? '测试中...' : '测试解析' }}
-        </button>
-        <button @click="probeAllSources" :disabled="isPinging || sources.length === 0"
-          class="px-3 py-1.5 rounded-lg bg-[var(--ys-surface-control)] hover:bg-[var(--ys-surface-hover)] text-xs text-gray-600 flex items-center gap-1.5 transition-all disabled:opacity-50"
-          title="实际发起取链，检测每个音源是否真的可用">
-          <Gauge :class="['w-3.5 h-3.5 text-emerald-600', isPinging ? 'animate-spin' : '']" />
-          {{ isPinging ? `检测中 ${probeDone}/${sources.length}` : '全部检测' }}
-        </button>
-        <!-- 后台巡检开关（2026-12-02 用户要求）：巡检每轮都是**真实取链**，
-             脚本背后按次数计费的接口会因此被消耗。关掉后页面不再自动发起任何请求，
-             手动「测速」「全部检测」照常可用。 -->
-        <button
-          role="switch"
-          :aria-checked="probeSweepEnabled ? 'true' : 'false'"
-          @click="toggleProbeSweep"
-          :title="probeSweepEnabled
-            ? '后台巡检：每小时一轮，每轮最多 6 个源（会真实取链，消耗音源的调用次数）。点一下暂停'
-            : '后台巡检已暂停：页面不再自动取链。点一下恢复（每小时一轮）'"
-          class="px-3 py-1.5 rounded-lg bg-[var(--ys-surface-control)] hover:bg-[var(--ys-surface-hover)] text-xs text-gray-600 flex items-center gap-1.5 transition-all">
-          <Timer :class="['w-3.5 h-3.5', probeSweepEnabled ? 'text-emerald-600' : 'text-gray-400']" />
-          巡检{{ probeSweepEnabled ? '开' : '关' }}
-        </button>
         <button v-if="sourceHealth.cooldownCount.value > 0" @click="resetAllHealth"
           class="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-xs text-rose-600 flex items-center gap-1.5 transition-all"
           title="清除所有音源的熔断冷却状态">
           <ShieldOff class="w-3.5 h-3.5" />
           重置熔断
-        </button>
-        <button @click="cleanupDeadSources" :disabled="cleaning || sources.length === 0"
-          class="px-3 py-1.5 rounded-lg bg-[var(--ys-surface-control)] hover:bg-[var(--ys-surface-hover)] text-xs text-gray-600 flex items-center gap-1.5 transition-all disabled:opacity-50"
-          :title="`按测速记录点判定：最近 ${DEAD_STREAK} 次连续失败才算失效，一次性移除`">
-          <Trash2 :class="['w-3.5 h-3.5 text-amber-500', cleaning ? 'animate-spin' : '']" />
-          {{ cleaning ? '清理中…' : '清理失效音源' }}
         </button>
         <button @click="openImportModal"
           class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm">
@@ -78,6 +46,7 @@
         {{ cleanupMsg }}
         <button @click="cleanupMsg = ''" class="ml-2 text-gray-500 hover:text-gray-600">关闭</button>
       </div>
+      <p v-if="deadCleanupArmed" class="text-[11px] text-rose-700" role="status">将移除 {{ deadCleanupCount }} 个最近连续 {{ deadStreak }} 次测速失败的音源配置；可重新导入，不会删除本地已下载文件。5 秒内再点一次确认。</p>
 
       <!-- ── 外挂音源（musicdl）：入口行（v2.1.89 起详情在独立子页）──────
            这一行只留状态与入口 —— 56 个源的开关在子页里，首页放不下。
@@ -332,33 +301,48 @@
                 每日自动启动前 5 个音源）══
            成绩来自「每次真实取链探测」，存在服务端账本里：浏览器关着的时候，
            每天到点也照样能按成绩重排启用池。 -->
-      <SectionCard :icon="Gauge" title="每日成绩单" sub="按实测成功率给音源排队，每天自动套用前几名" compact>
-        <div class="mb-2 flex flex-wrap items-center gap-1.5">
-          <button
-            @click="applyDailyTop"
-            :disabled="dailyApplying || !dailyStats.recommend.length"
-            title="把启用池整批换成今日成功率最高的几个（顺序即取链优先级）"
-            class="ys-press flex items-center gap-1.5 rounded-[8px] px-2.5 py-1.5 text-[12px] font-medium transition-colors disabled:opacity-50"
-            :class="dailyStats.recommend.length
-              ? 'bg-[var(--ys-text)] text-white'
-              : 'border border-[var(--ys-border)] bg-white text-[var(--ys-text-muted)]'"
-          >
-            <Loader2 v-if="dailyApplying" class="h-3.5 w-3.5 animate-spin" />
-            <Gauge v-else class="h-3.5 w-3.5" />
-            <span>套用今日前 {{ dailyTopN }} 个</span>
-          </button>
+      <SectionCard :icon="Gauge" title="每日成绩单" sub="按实测成功率给音源排队，每天自动套用前几名" compact
+        :data-hl="hlAttr('probe', 'latest')" data-hl-group="probe">
+        <!-- ── 第一排：策略 ───────────────────────────────────────────
+             2026-12-11 用户：「套用前五个」要能设置数量 —— 数字直接写回服务端配置
+             source_daily_top_n（服务端夹在 1..20），4 点重排也按这个数走。 -->
+        <div class="mb-1.5 flex flex-wrap items-center gap-1.5">
+          <div class="flex items-center gap-1 rounded-[8px] border border-[var(--ys-border)] bg-white px-1.5 py-1">
+            <button
+              @click="applyDailyTop"
+              :disabled="dailyApplying || !dailyStats.recommend.length"
+              title="按最新有记录日期的排名整批替换启用池（顺序即取链优先级）"
+              class="ys-press flex items-center gap-1 rounded px-1 text-[12px] font-medium transition-colors disabled:opacity-50"
+              :class="dailyStats.recommend.length ? 'text-[var(--ys-text)] hover:text-emerald-600' : 'text-[var(--ys-text-muted)]'"
+            >
+              <Loader2 v-if="dailyApplying" class="h-3.5 w-3.5 animate-spin" />
+              <Gauge v-else class="h-3.5 w-3.5" />
+              <span>套用前</span>
+            </button>
+            <input
+              v-model.number="dailyTopN"
+              type="number"
+              min="1"
+              max="20"
+              step="1"
+              @change="commitDailyTopN"
+              title="套用 / 每日重排启用几个（1–20）"
+              class="w-9 rounded border border-[var(--ys-border)] bg-[var(--ys-surface-sunken)] px-1 py-0.5 text-center font-mono text-[12px] text-[var(--ys-text)] outline-none focus:border-emerald-500/40"
+            />
+            <span class="text-[12px] text-[var(--ys-text-muted)]">个</span>
+          </div>
           <button
             @click="toggleDailyTop"
             role="switch"
             :aria-checked="dailyTopOn"
-            :title="`每天 ${dailyTopHour} 点按当天成绩自动重排启用池；关掉只是不动启用池，成绩单照常记录`"
+            :title="`每天服务端 ${dailyTopHour} 点按最近有记录的日期自动重排启用池`"
             class="ys-press flex items-center gap-1.5 rounded-[8px] px-2.5 py-1.5 text-[12px] font-medium transition-colors"
             :class="dailyTopOn
               ? 'bg-[var(--ys-text)] text-white'
               : 'border border-[var(--ys-border)] bg-white text-[var(--ys-text-muted)] hover:bg-black/[0.04] hover:text-[var(--ys-text)]'"
           >
             <Timer class="h-3.5 w-3.5" />
-            <span>每天 {{ dailyTopHour }} 点自动重排：{{ dailyTopOn ? '开' : '关' }}</span>
+            <span>服务端每天 {{ dailyTopHour }} 点自动重排：{{ dailyTopOn ? '开' : '关' }}</span>
           </button>
           <button
             @click="toggleAutoProbe"
@@ -375,7 +359,7 @@
           </button>
           <button
             @click="loadDailyStats"
-            title="重新读成绩单"
+            title="刷新成绩单与服务端测速状态"
             class="ys-press flex items-center gap-1.5 rounded-[8px] border border-[var(--ys-border)] bg-white px-2.5 py-1.5 text-[12px] text-[var(--ys-text-muted)] transition-colors hover:text-[var(--ys-text)]"
           >
             <RotateCw class="h-3.5 w-3.5" />
@@ -383,35 +367,138 @@
           </button>
         </div>
 
-        <p v-if="!dailyStats.items.length" class="text-[11px] leading-relaxed text-gray-500">
-          今天还没有测速记录。巡检每轮最多测 {{ SWEEP_BUDGET }} 个源（每小时一轮）；服务端也会自己定时测一轮（见下方开关），测过之后这里就会出现排名。
-        </p>
-        <div v-else class="space-y-1">
-          <div
-            v-for="row in dailyStats.items.slice(0, 8)"
-            :key="row.id"
-            class="flex items-center gap-2 text-[11px]"
+        <!-- ── 第二排：手动测试 + 清理失效音源 ────────────────────────
+             2026-12-11 用户：「把巡检和测试解析、全部检测都移动到成绩单，入口名称
+             改成『手动测试』这类表述」——所以页头只留导入与重置熔断，检测动作全在这里；
+             「清理失效音源」也从页头搬进来，并改成主题色按钮。 -->
+        <div class="mb-2 flex flex-wrap items-center gap-1.5">
+          <span class="shrink-0 text-[11px] font-medium text-[var(--ys-text-muted)]">手动测试</span>
+          <button
+            @click="probeAllSources"
+            :disabled="isPinging || sources.length === 0"
+            title="实际发起取链，把每个音源都测一遍（会消耗音源的调用次数）"
+            class="ys-press flex items-center gap-1.5 rounded-[8px] border border-[var(--ys-border)] bg-white px-2.5 py-1.5 text-[12px] text-[var(--ys-text-muted)] transition-colors hover:text-[var(--ys-text)] disabled:opacity-50"
           >
-            <span class="w-4 shrink-0 text-right font-mono text-gray-400">{{ row.rank }}</span>
-            <span class="min-w-0 flex-1 truncate" :class="isActive(row.id) ? 'text-[var(--ys-text)]' : 'text-gray-500'" :title="row.name || row.id">
-              {{ row.name || row.id }}
-            </span>
-            <span class="shrink-0 font-mono" :class="row.rate >= 60 ? 'text-emerald-600' : 'text-rose-500'">{{ row.rate }}%</span>
-            <span class="w-12 shrink-0 text-right font-mono text-[10px] text-gray-400">{{ row.ok }}/{{ row.ok + row.fail }}</span>
-            <span v-if="isActive(row.id)" class="shrink-0 rounded bg-[var(--ys-surface-sunken)] px-1 text-[10px] text-gray-500">启用中</span>
-            <span v-else class="w-10 shrink-0"></span>
-          </div>
+            <Gauge :class="['h-3.5 w-3.5 text-emerald-600', isPinging ? 'animate-spin' : '']" />
+            <span>{{ isPinging ? `测速中 ${probeDone}/${sources.length}` : '全部音源' }}</span>
+          </button>
+          <button
+            @click="testActiveResolution"
+            :disabled="isTesting || !activeSourceId"
+            title="对当前激活音源发起一次真实取链测试"
+            class="ys-press flex items-center gap-1.5 rounded-[8px] border border-[var(--ys-border)] bg-white px-2.5 py-1.5 text-[12px] text-[var(--ys-text-muted)] transition-colors hover:text-[var(--ys-text)] disabled:opacity-50"
+          >
+            <PlayCircle :class="['h-3.5 w-3.5 text-blue-500', isTesting ? 'animate-spin' : '']" />
+            <span>{{ isTesting ? '测试中…' : '当前音源' }}</span>
+          </button>
+          <!-- 自动巡检开关（原页头「巡检开/关」）：每轮都是真实取链，
+               按次数计费的接口会被消耗，所以保留一键暂停。 -->
+          <button
+            role="switch"
+            :aria-checked="probeSweepEnabled ? 'true' : 'false'"
+            @click="toggleProbeSweep"
+            :title="probeSweepEnabled
+              ? `自动巡检：每小时一轮，每轮最多 ${SWEEP_BUDGET} 个源，所有音源轮流测（会真实取链）。点一下暂停`
+              : '自动巡检已暂停：页面不再自动取链。点一下恢复（每小时一轮）'"
+            class="ys-press flex items-center gap-1.5 rounded-[8px] border border-[var(--ys-border)] bg-white px-2.5 py-1.5 text-[12px] text-[var(--ys-text-muted)] transition-colors hover:text-[var(--ys-text)]"
+          >
+            <Timer :class="['h-3.5 w-3.5', probeSweepEnabled ? 'text-emerald-600' : 'text-gray-400']" />
+            <span>自动巡检：{{ probeSweepEnabled ? '开' : '关' }}</span>
+          </button>
+
+          <span class="ml-auto flex flex-wrap items-center gap-1.5">
+            <span class="text-[11px] text-[var(--ys-text-muted)]">连续失败</span>
+            <input
+              v-model.number="deadStreak"
+              type="number"
+              min="1"
+              max="10"
+              step="1"
+              @change="commitDeadStreak"
+              title="最近连续失败几次算失效（1–10）"
+              class="w-9 rounded border border-[var(--ys-border)] bg-[var(--ys-surface-sunken)] px-1 py-0.5 text-center font-mono text-[12px] text-[var(--ys-text)] outline-none focus:border-emerald-500/40"
+            />
+            <span class="text-[11px] text-[var(--ys-text-muted)]">次判定失效</span>
+            <button
+              @click="cleanupDeadSources"
+              :disabled="cleaning || sources.length === 0"
+              class="ys-press flex items-center gap-1.5 rounded-[8px] bg-emerald-600 px-2.5 py-1.5 text-[12px] font-medium text-white transition-colors hover:bg-emerald-700 disabled:opacity-50"
+              :title="deadCleanupArmed ? '确认移除这批连续失败的音源' : `按测速记录点判定：最近 ${deadStreak} 次连续失败才算失效，一次性移除`"
+            >
+              <Trash2 :class="['h-3.5 w-3.5', cleaning ? 'animate-spin' : '']" />
+              <span>{{ cleaning ? '清理中…' : deadCleanupArmed ? `确认移除 ${deadCleanupCount} 个？` : '清理失效音源' }}</span>
+            </button>
+          </span>
         </div>
-        <p class="mt-2 text-[10px] leading-relaxed text-gray-500">
-          成功率是平滑值（只测一次成功不算 100%，一次失败也不会直接归零），按今天这个窗口统计；
-          最右是「成功/总次数」。{{ dailyTopOn
-            ? `每天 ${dailyTopHour} 点会把启用池换成前 ${dailyTopN} 个（当天没有成绩时保持不动）。`
-            : '自动重排已关闭，成绩单照常记录。' }}
+
+        <p v-if="!dailyStats.items.length" class="text-[11px] leading-relaxed text-gray-500">
+          {{ dailyStatsEmptyText }}
         </p>
-        <p class="mt-1 text-[10px] leading-relaxed text-gray-500">
-          {{ autoProbeOn
-            ? `服务端每 ${autoProbeEvery} 小时自己测一轮（不用开着页面）`
-            : '服务端自动测速已关闭，只有开着这个页面时才会测' }}{{ autoProbeStatusText }}
+        <template v-else>
+          <!-- 2026-12-11（用户）：别再用一句「各音源合计成功 x/y 次」带过 ——
+               直接给一张近 N 天测速柱状图，左边放累计成功 x/y。 -->
+          <div
+            v-if="probeDayBars.length"
+            class="mb-2 flex items-end gap-3 rounded-[10px] bg-[var(--ys-surface-sunken)] px-2.5 py-2"
+          >
+            <div class="shrink-0">
+              <div class="text-[10px] leading-tight text-gray-500">累计成功 / 测速</div>
+              <div class="font-mono text-[15px] font-semibold leading-tight text-[var(--ys-text)]">
+                {{ dailyStats.totals?.ok || 0 }}<span class="text-[11px] font-normal text-gray-400">/{{ dailyStats.totals?.samples || 0 }}</span>
+              </div>
+              <div class="text-[10px] leading-tight text-gray-400">近 {{ probeDayBars.length }} 天逐日</div>
+            </div>
+            <MiniBars :items="probeDayBars" :height="46" class="min-w-0 flex-1 max-w-[340px]" />
+          </div>
+
+          <div class="space-y-1">
+            <div
+              v-for="row in scoreboardRows"
+              :key="row.id"
+              class="flex items-center gap-2 text-[11px]"
+            >
+              <span class="w-4 shrink-0 text-right font-mono text-gray-400">{{ row.rank }}</span>
+              <span class="min-w-0 flex-1 truncate" :class="isActive(row.id) ? 'text-[var(--ys-text)]' : 'text-gray-500'" :title="row.name || row.id">
+                {{ row.name || row.id }}
+              </span>
+              <!-- 走势用小图替掉一列数字：每天一个柱，高=当天成功率，颜色跟着 60% 分档 -->
+              <MiniTrend
+                v-if="trailOf(row).length > 1"
+                :points="trailOf(row)"
+                :height="15"
+                :width="52"
+                class="shrink-0"
+              />
+              <template v-if="row.samples > 0">
+                <span class="shrink-0 font-mono" :class="row.rate >= 60 ? 'text-emerald-600' : 'text-rose-500'">{{ row.rate }}%</span>
+                <span class="w-11 shrink-0 text-right font-mono text-[10px] text-gray-400" :title="`本期成功 ${row.ok} 次 / 测速 ${row.ok + row.fail} 次`">{{ row.ok }}/{{ row.ok + row.fail }}</span>
+              </template>
+              <template v-else>
+                <!-- 2026-12-11 用户：成绩单不只显示已启用的源，测过的都要在 ——
+                     今天没测的用「未测」占位，累计 x/y 照常给，别让行看起来像坏的。 -->
+                <span class="shrink-0 rounded bg-[var(--ys-surface-sunken)] px-1 text-[10px] text-gray-500" :title="`今天没有测速记录；最近一次 ${row.last_day || '—'}`">今天未测</span>
+                <span class="w-11 shrink-0"></span>
+              </template>
+              <span class="shrink-0 text-right font-mono text-[11px] font-semibold text-[var(--ys-text)]" :title="`累计成功 ${row.total_ok || 0} 次 / 测速 ${row.total_samples || 0} 次`">累计 {{ row.total_ok || 0 }}/{{ row.total_samples || 0 }}</span>
+              <span v-if="isActive(row.id)" class="shrink-0 rounded bg-[var(--ys-surface-sunken)] px-1 text-[10px] text-gray-500">启用中</span>
+              <span v-else class="w-10 shrink-0"></span>
+            </div>
+          </div>
+          <!-- 展开 / 收起：默认只显示前一半（至少 5 行），剩下的折起来 -->
+          <button
+            v-if="scoreboardFoldable"
+            @click="scoreboardExpanded = !scoreboardExpanded"
+            class="ys-press mt-1.5 flex items-center gap-1 text-[11px] text-[var(--ys-text-muted)] transition-colors hover:text-[var(--ys-text)]"
+          >
+            <ChevronDown class="h-3 w-3 transition-transform" :class="scoreboardExpanded ? 'rotate-180' : ''" />
+            <span>{{ scoreboardExpanded ? '收起' : `展开其余 ${dailyStats.items.length - scoreboardFoldAt} 个` }}</span>
+          </button>
+        </template>
+        <p class="mt-2 text-[10px] leading-relaxed text-gray-500" :title="dailyStatsWindowTitle">
+          {{ dailyStatsWindowText }}。成功率是平滑值；「x/y」左边成功次数、右边测速次数，加粗那列是累计（不受 {{ dailyStats.days || 1 }} 天窗口裁剪影响），小竖条是每天的成功率。测过的音源都在，今天没测的标「今天未测」。
+        </p>
+        <p class="mt-1 text-[10px] leading-relaxed text-gray-500" :title="autoProbeLocalTime">
+          {{ autoProbeStatusText }}
         </p>
       </SectionCard>
 
@@ -435,6 +522,7 @@
             <span class="mt-0.5 block text-[11px] leading-snug text-gray-500">订阅的歌单有新歌时自动取链落盘，不用开着网页</span>
           </div>
         </div>
+        <p v-if="sourceDeleteArm" class="mb-2 text-[11px] text-rose-700" role="status">将移除选中的音源配置；可重新导入，不会删除本地已下载文件。5 秒内再点一次确认。</p>
         <div class="space-y-2">
           <div v-for="a in apiSources" :key="a.id"
                class="flex flex-wrap items-center gap-3 rounded-xl border border-[var(--ys-border)] bg-white px-3.5 py-2.5">
@@ -450,10 +538,10 @@
               <p class="mt-0.5 truncate font-mono text-[11px] text-gray-500">{{ a.base_url }}</p>
               <p v-if="a.note" class="mt-0.5 truncate text-[11px] text-emerald-600">{{ a.note }}</p>
             </div>
-            <button @click="removeApiSource(a)"
+            <button @click="requestRemoveApiSource(a)"
               class="shrink-0 rounded-lg p-1.5 text-gray-300 transition-colors hover:bg-rose-50 hover:text-rose-500"
-              title="移除该音源">
-              <Trash2 class="w-3.5 h-3.5" />
+              :title="sourceDeleteArm === `api:${a.id}` ? '再次点击确认移除' : '移除该音源'">
+              {{ sourceDeleteArm === `api:${a.id}` ? '确认？' : '' }}<Trash2 v-if="sourceDeleteArm !== `api:${a.id}`" class="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
@@ -568,9 +656,7 @@
               title="重置该音源的熔断状态">
               <ShieldOff class="w-3.5 h-3.5" />
             </button>
-            <button @click="deleteSource(s.id)" class="p-1 rounded-lg hover:bg-red-50 text-gray-300 hover:text-red-400 transition-colors" title="删除">
-              <Trash2 class="w-3.5 h-3.5" />
-            </button>
+            <button @click="requestDeleteSource(s.id)" class="p-1 rounded-lg hover:bg-red-50 text-gray-300 hover:text-red-400 transition-colors" :title="sourceDeleteArm === `source:${s.id}` ? '再次点击确认删除' : '删除'">{{ sourceDeleteArm === `source:${s.id}` ? '确认？' : '' }}<Trash2 v-if="sourceDeleteArm !== `source:${s.id}`" class="w-3.5 h-3.5" /></button>
           </div>
         </div>
       </div>
@@ -912,10 +998,11 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onUnmounted, onBeforeUnmount } from 'vue'
 import { currentView } from '../services/navBus'
 import { SourcesAPI, ProtocolAPI, NasAPI, ConfigAPI, BackendDownloadAPI, LxHostAPI } from '../api/client'
 import { withBase } from '../services/basePath.js'
+import { fmtLocalDateTime, fmtRelativeTime } from '../services/logTime.js'
 import { lxRuntime } from '../engine/lx-runtime'
 import { sourceHealth } from '../services/sourceHealth'
 import { sourceCooling, coolingSourceLabel } from '../services/sourceCooling.js'
@@ -941,8 +1028,11 @@ import {
 import { isNotReadyError, explainSourceError } from '../engine/source-error'
 import { DEAD_STREAK, PROBE_SWEEP_INTERVAL_MS, SWEEP_BUDGET, chooseProbePlatform, isDeadByHistory as isDeadByHistoryOf, probeSuccessSummary, sweepPlan } from '../services/probePlan'
 import { platformName } from '../services/libraryFields'
+import { hlAttr } from '../services/rowHighlight.js'
 import PageShell from './PageShell.vue'
 import SectionCard from './SectionCard.vue'
+import MiniBars from './MiniBars.vue'
+import MiniTrend from './MiniTrend.vue'
 import InlineNotice from './InlineNotice.vue'
 import ActionCard from './ActionCard.vue'
 import MusicDLSourcePanel from './MusicDLSourcePanel.vue'
@@ -1026,44 +1116,147 @@ function reportProbeToServer(id, ok) {
   if (!probeReportTimer) probeReportTimer = setTimeout(flushProbeReports, 300)
 }
 
-const dailyStats = ref({ days: 1, items: [], recommend: [], active: [] })
+const dailyStats = ref({ days: 1, items: [], recommend: [], active: [], totals: {}, daily: [] })
+const dailyStatsEmptyText = ref('正在读取成绩单…')
+// 近 N 天逐日测速总量（柱高=测速次数，颜色按当天成功率分档）—— 2026-12-11 用户要图表。
+// 分档与控制台保持一致：≥60 绿、≥40 琥珀、其余玫红，三处图看同一套颜色。
+const probeDayBars = computed(() => (Array.isArray(dailyStats.value.daily) ? dailyStats.value.daily : [])
+  .map((day) => {
+    const samples = Number(day.samples) || 0
+    const rate = Number(day.rate) || 0
+    return {
+      key: day.date,
+      value: samples,
+      color: rate >= 60 ? 'bg-emerald-500' : rate >= 40 ? 'bg-amber-400' : 'bg-rose-400',
+      title: `${day.date} · 成功 ${day.ok || 0}/${samples}（${rate}%）`,
+    }
+  }))
+// 单个音源的逐日成功率走势（成绩单每行的小竖条），数据来自后端 trail。
+function trailOf(row) {
+  const trail = Array.isArray(row?.trail) ? row.trail : []
+  return trail.map((point) => {
+    const ok = Number(point.ok) || 0
+    const fail = Number(point.fail) || 0
+    const samples = ok + fail
+    const rate = samples > 0 ? Math.round((ok / samples) * 100) : 0
+    return {
+      key: point.date,
+      value: rate,
+      color: rate >= 60 ? 'bg-emerald-500' : rate >= 40 ? 'bg-amber-400' : 'bg-rose-400',
+      title: `${point.date} · 成功 ${ok}/${samples}（${rate}%）`,
+    }
+  })
+}
+// 2026-12-11 用户：成绩单要能「展开」一半之后的音源 —— 默认先只显示前一半
+// （至少 5 行，免得只有两三个源时还留个展开按钮），剩下的折起来。
+const scoreboardExpanded = ref(false)
+const scoreboardFoldAt = computed(() => Math.max(5, Math.ceil(dailyStats.value.items.length / 2)))
+const scoreboardFoldable = computed(() => dailyStats.value.items.length > scoreboardFoldAt.value)
+const scoreboardRows = computed(() => (scoreboardExpanded.value
+  ? dailyStats.value.items
+  : dailyStats.value.items.slice(0, scoreboardFoldAt.value)))
+const dailyStatsWindowText = computed(() => {
+  const { latestDay, serverToday, serverZone } = dailyStats.value
+  const zone = serverZone ? `（${serverZone}）` : ''
+  if (!latestDay) return `按服务端日期${zone}统计`
+  return `${latestDay === serverToday ? '统计日期' : '最近有记录的日期'} ${latestDay}${zone}`
+})
+// 成绩单按「服务端日期」切桶。宿主时钟常是 UTC，本地是 +08：本地早上 8 点前，
+// 服务端那边还是昨天 —— 不把这件事说清楚，用户会以为「今天的数据不见了」。
+const dailyStatsWindowTitle = computed(() => {
+  const zone = dailyStats.value.serverZone
+  const m = /^UTC([+-])(\d{2}):(\d{2})$/.exec(zone || '')
+  if (!m) return '成绩单按服务端日期切分'
+  const serverOffset = (m[1] === '-' ? -1 : 1) * (Number(m[2]) + Number(m[3]) / 60)
+  const localOffset = -new Date().getTimezoneOffset() / 60
+  const diff = localOffset - serverOffset
+  if (!diff) return '服务端时区与本地一致，日期按服务端日期切分'
+  const hours = Math.abs(diff)
+  const text = Number.isInteger(hours) ? `${hours} 小时` : `${hours.toFixed(1)} 小时`
+  return diff > 0
+    ? `服务端时区为 ${zone}，比本地慢 ${text}：本地凌晨到早上这段时间，成绩单显示的还是服务端「昨天」`
+    : `服务端时区为 ${zone}，比本地快 ${text}：成绩单会提前跨到服务端的「明天」`
+})
 const dailyTopOn = ref(true)
 const dailyTopN = ref(5)
 const dailyTopHour = ref(4)
 const dailyApplying = ref(false)
+
+/**
+ * 「套用前 N 个」的数量（2026-12-11 用户要求可设置）。
+ *
+ * N 有两个消费者，必须写进服务端配置：页面上的「套用」按钮取当前成绩单前 N 个，
+ * 服务端 4 点重排也读同一个 `source_daily_top_n`（服务端夹在 1..20）。
+ * 只改前端 ref 的话，第二天 4 点又会按旧数量重排。
+ */
+async function commitDailyTopN() {
+  const raw = Math.round(Number(dailyTopN.value) || 0)
+  const next = raw >= 1 && raw <= 20 ? raw : 5
+  const changed = next !== dailyTopN.value
+  dailyTopN.value = next
+  if (!changed) return
+  try {
+    await ConfigAPI.save({ source_daily_top_n: next })
+    logInfo('每日重排', `套用数量改为前 ${next} 个`)
+    await loadDailyStats()
+  } catch (e) {
+    logWarn('每日重排', '保存套用数量失败', describeError(e))
+  }
+}
 // 服务端自动测速（2026-12-06 用户：「页面不可能一直挂着啊」）——成绩单不再只靠页面巡检。
 const autoProbeOn = ref(true)
 const autoProbeEvery = ref(6)
-const autoProbeStatus = ref({})
-
-/** 「服务端最近一轮」的一句话：跑过就报时间与成败，没跑过就说明还要等开机 grace */
-const autoProbeStatusText = computed(() => {
-  const st = autoProbeStatus.value || {}
-  if (st.running) return '（正在测…）'
-  if (!st.last_run_at) {
-    return st.last_error ? `（上一轮跳过：${st.last_error}）` : '（还没跑过第一轮，开机约两分钟后开始）'
-  }
-  return `（最近一次 ${st.last_run_at}：成功 ${st.last_ok || 0}、失败 ${st.last_fail || 0}）`
+const autoProbeStatus = ref(null)
+const autoProbeLocalTime = computed(() => {
+  const ms = autoProbeStatus.value?.last_run_at_ms
+  return ms > 0 ? `本地时间 ${fmtLocalDateTime(ms)}` : ''
 })
 
-/** 读服务端成绩单（今天这个窗口 + 今日建议名单） */
+const autoProbeStatusText = computed(() => {
+  const st = autoProbeStatus.value
+  if (!st) return '暂无服务端自动测速状态'
+  const when = st.last_run_at_ms > 0
+    ? fmtRelativeTime(st.last_run_at_ms, nowTs.value)
+    : st.last_run_at ? `${st.last_run_at}（服务端时间）` : ''
+  const ok = st.last_ok || 0
+  const fail = st.last_fail || 0
+  const lastRound = when && ok + fail > 0
+    ? `最近完成的一轮 ${when}，共测速 ${ok + fail} 个音源，成功 ${ok} 个，失败 ${fail} 个`
+    : '暂无已完成的服务端测速'
+  if (st.running) return `服务端正在测速。${lastRound}`
+  if (st.last_skipped || (!when && st.last_error)) return `服务端最近一轮因洛雪宿主不可用已跳过。${lastRound}`
+  return lastRound
+})
+
+let dailyStatsRequest = 0
+/** 读取最新日期桶和服务端自动测速状态。 */
 async function loadDailyStats() {
+  const request = ++dailyStatsRequest
   try {
     const res = await SourcesAPI.probeStats(1, dailyTopN.value)
+    if (request !== dailyStatsRequest) return
     const data = res?.data || {}
     dailyStats.value = {
       days: Number(data.days) > 0 ? Number(data.days) : 1,
       items: Array.isArray(data.items) ? data.items : [],
       recommend: Array.isArray(data.recommend) ? data.recommend : [],
       active: Array.isArray(data.active) ? data.active : [],
+      latestDay: data.latest_day,
+      serverToday: data.server_today,
+      serverZone: data.server_zone,
+      totals: data.totals && typeof data.totals === 'object' ? data.totals : {},
+      daily: Array.isArray(data.daily) ? data.daily : [],
     }
-    // 服务端自动测速的现场（老后端没有 auto 字段 → 按「开着、6 小时」显示）
+    dailyStatsEmptyText.value = `暂无测速记录。页面巡检每轮最多测 ${SWEEP_BUDGET} 个源（每小时一轮），服务端也按间隔自己测一轮；测过之后这里就会出现排名。`
+    // 老后端没有 auto 字段时保留开关和间隔默认值。
     const auto = data.auto || {}
     autoProbeOn.value = auto.enabled !== false
     const every = Number(auto.every_hours)
     autoProbeEvery.value = every > 0 ? every : 6
-    autoProbeStatus.value = auto.status || {}
-  } catch (_) { /* 成绩单拿不到不该影响探测 */ }
+    autoProbeStatus.value = auto.status || null
+  } catch (_) {
+    if (request === dailyStatsRequest) dailyStatsEmptyText.value = '暂时无法读取成绩单。'
+  }
 }
 
 /** 读三个配置项：开关、前几名、几点重排 */
@@ -1078,12 +1271,12 @@ async function loadDailyConfig() {
   } catch (_) {}
 }
 
-/** 把启用池整批换成「今日前五」（顺序即优先级） */
+/** 按成绩单排名整批替换启用池（顺序即优先级） */
 async function applyDailyTop() {
   if (dailyApplying.value) return
   const ids = dailyStats.value.recommend
   if (!ids.length) {
-    logWarn('每日重排', '今天还没有测速成绩，没法套用')
+    logWarn('每日重排', '暂无测速成绩可套用')
     return
   }
   dailyApplying.value = true
@@ -1091,7 +1284,7 @@ async function applyDailyTop() {
     const res = await SourcesAPI.setPool(ids)
     const bad = apiError(res, '套用失败')
     if (bad) {
-      logWarn('每日重排', '套用今日前五失败', bad)
+      logWarn('每日重排', '套用成绩单排名失败', bad)
       return
     }
     const pool = Array.isArray(res.data?.active_source_ids) ? res.data.active_source_ids : ids
@@ -1100,10 +1293,10 @@ async function applyDailyTop() {
       try { await loadScriptIntoRuntime(id) } catch (_) {}
     }
     emitPool()
-    logInfo('每日重排', `已按今日成绩启用 ${pool.length} 个音源`, pool.join(' > '))
+    logInfo('每日重排', `已按成绩单排名启用 ${pool.length} 个音源`, pool.join(' > '))
     await loadDailyStats()
   } catch (e) {
-    logWarn('每日重排', '套用今日前五异常', describeError(e))
+    logWarn('每日重排', '套用成绩单排名异常', describeError(e))
   } finally {
     dailyApplying.value = false
   }
@@ -1115,7 +1308,7 @@ async function toggleDailyTop() {
   try {
     await ConfigAPI.save({ source_daily_top: next })
     dailyTopOn.value = next
-    logInfo('每日重排', next ? `已开启：每天 ${dailyTopHour.value} 点按当天成绩重排前 ${dailyTopN.value} 个` : '已关闭自动重排（成绩单照常记录）')
+    logInfo('每日重排', next ? `已开启：每天服务端 ${dailyTopHour.value} 点按成绩单重排前 ${dailyTopN.value} 个` : '已关闭自动重排（成绩单照常记录）')
     await loadDailyStats()
   } catch (e) {
     logWarn('每日重排', '保存开关失败', describeError(e))
@@ -1184,6 +1377,35 @@ const probingIds = ref([])
 const isTesting = ref(false)
 // 「一键清理失效音源」的状态
 const cleaning = ref(false)
+const deadCleanupArmed = ref(false)
+const sourceDeleteArm = ref('')
+let sourceDeleteTimer = 0
+function armSourceDelete(id) { sourceDeleteArm.value = String(id); clearTimeout(sourceDeleteTimer); sourceDeleteTimer = setTimeout(() => { sourceDeleteArm.value = '' }, 5000) }
+function confirmSourceDelete(id) { if (sourceDeleteArm.value !== String(id)) { armSourceDelete(id); return false } sourceDeleteArm.value = ''; clearTimeout(sourceDeleteTimer); return true }
+function requestRemoveApiSource(item) { if (confirmSourceDelete(`api:${item.id}`)) removeApiSource(item) }
+function requestDeleteSource(id) { if (confirmSourceDelete(`source:${id}`)) deleteSource(id) }
+const deadCleanupCount = ref(0)
+/**
+ * 「最近 x 次失败」算失效（2026-12-11 用户要求可设）。
+ *
+ * 原来阈值写死成 `DEAD_STREAK`(3)。有的源本来就时好时坏，3 次连败会误杀；
+ * 也有的源一天掉链十几次，3 次太宽松 —— 所以做成页面可调项，存 localStorage
+ * （纯前端判据，不进服务端账本）。上限 10 = 本地只留 10 条记录点，再大就没意义了。
+ */
+const DEAD_STREAK_PREF = 'source_dead_streak'
+const deadStreak = ref((() => {
+  const n = Math.round(Number(loadPref(DEAD_STREAK_PREF, '')) || 0)
+  return n >= 1 && n <= 10 ? n : DEAD_STREAK
+})())
+function commitDeadStreak() {
+  const n = Math.round(Number(deadStreak.value) || 0)
+  deadStreak.value = n >= 1 && n <= 10 ? n : DEAD_STREAK
+  savePref(DEAD_STREAK_PREF, String(deadStreak.value))
+  resetDeadCleanupArm() // 阈值变了，之前算好的那批要重新确认
+}
+let deadCleanupTimer = 0
+function resetDeadCleanupArm() { deadCleanupArmed.value = false; clearTimeout(deadCleanupTimer) }
+onBeforeUnmount(() => { clearTimeout(sourceDeleteTimer); clearTimeout(deadCleanupTimer) })
 const cleanupMsg = ref('')
 const showImportModal = ref(false)
 // 批量导入：URL 走多行文本，本地脚本走多选文件
@@ -1685,23 +1907,21 @@ async function cleanupDeadSources() {
   if (cleaning.value || !sources.value.length) return
   cleanupMsg.value = ''
 
-  const dead = sources.value.filter(s => isDeadByHistoryOf(probeHistory.value, s.id))
+  const streak = deadStreak.value
+  const dead = sources.value.filter(s => isDeadByHistoryOf(probeHistory.value, s.id, streak))
   if (!dead.length) {
-    cleanupMsg.value = `没有连续失败 ${DEAD_STREAK} 次的音源（判据来自下方的测速记录点）`
+    cleanupMsg.value = `没有连续失败 ${streak} 次的音源（判据来自下方的测速记录点）`
     return
   }
 
-  const detail = dead.map((d) => {
-    const list = probeHistory.value[d.id] || []
-    const last = list[list.length - 1]
-    const when = last ? new Date(last.t).toLocaleTimeString('zh-CN', { hour12: false }) : ''
-    return `· ${d.name}（最近 ${DEAD_STREAK} 次全失败，最后一次 ${when}）`
-  }).join('\n')
-
-  if (!confirm(`以下 ${dead.length} 个音源最近连续 ${DEAD_STREAK} 次测速都失败：\n\n${detail}\n\n确定移除吗？（此操作不可撤销）`)) {
-    cleanupMsg.value = `已判定 ${dead.length} 个连续失败的音源，但未移除`
+  if (!deadCleanupArmed.value || deadCleanupCount.value !== dead.length) {
+    deadCleanupCount.value = dead.length
+    deadCleanupArmed.value = true
+    clearTimeout(deadCleanupTimer)
+    deadCleanupTimer = setTimeout(resetDeadCleanupArm, 5000)
     return
   }
+  resetDeadCleanupArm()
 
   cleaning.value = true
   try {
@@ -2081,7 +2301,6 @@ async function loadApiSources() {
 
 /** 删除一个 API 音源 */
 async function removeApiSource(item) {
-  if (!confirm(`确定移除音源「${item.name}」？`)) return
   pageError.value = ''
   try {
     await SourcesAPI.apiDelete(item.id)
@@ -2094,7 +2313,6 @@ async function removeApiSource(item) {
 }
 
 async function deleteSource(id) {
-  if (!confirm('确定要删除此音源吗？')) return
   const delName = sourceName(id)
   pageError.value = ''
   try {
@@ -2322,10 +2540,10 @@ onMounted(() => {
   loadProtocols()
   loadLxHost()
   loadApiSources()
-  startTick()
   startAutoProbe()
-  loadDailyConfig()
-  loadDailyStats()
+  loadDailyConfig().then(loadDailyStats)
+  if (currentView.value === 'sources') startSourcePageRefresh()
+  document.addEventListener('visibilitychange', refreshVisibleDailyStats)
   // 第一次进页面：还没有任何测速记录就先探一轮，不然要干等一小时才有记录点
   // （开关关着就别探 —— 用户明确说了不想自动消耗源的用量）。
   if (probeSweepEnabled.value && !Object.keys(probeHistory.value).length) {
@@ -2340,9 +2558,34 @@ onMounted(() => {
 //    成绩单永远是空的、排名推不动。现在只在组件卸载时停。
 // 2026-10-17：原实现挂在 onActivated/onDeactivated 上 —— SwipePager 没有 KeepAlive，
 // 那两个钩子从来不会触发（死代码）。改成 watch 导航总线的共享 currentView（本页 = sources）。
-watch(currentView, (v) => {
-  if (v === 'sources') { startTick(); loadLxHost(); return }
+let dailyStatsTimer = 0
+
+function refreshVisibleDailyStats() {
+  if (currentView.value === 'sources' && !document.hidden) {
+    nowTs.value = Date.now()
+    loadDailyStats()
+  }
+}
+
+function startSourcePageRefresh() {
+  startTick()
+  clearInterval(dailyStatsTimer)
+  dailyStatsTimer = setInterval(refreshVisibleDailyStats, 60_000)
+}
+
+function stopSourcePageRefresh() {
   stopTick()
+  clearInterval(dailyStatsTimer)
+}
+
+watch(currentView, (v) => {
+  if (v === 'sources') {
+    startSourcePageRefresh()
+    refreshVisibleDailyStats()
+    loadLxHost()
+  } else {
+    stopSourcePageRefresh()
+  }
 })
 
 /**
@@ -2364,8 +2607,11 @@ watch(showImportModal, (open) => {
 })
 
 onUnmounted(() => {
-  stopTick()
+  stopSourcePageRefresh()
+  document.removeEventListener('visibilitychange', refreshVisibleDailyStats)
   stopAutoProbe()
+  clearTimeout(deadCleanupTimer)
+  clearTimeout(sourceDeleteTimer)
   document.removeEventListener('dragover', guardPageDrop)
   document.removeEventListener('drop', guardPageDrop)
 })

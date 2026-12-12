@@ -1021,9 +1021,8 @@ async function fillRunMissing(row) {
 }
 
 /** 删除订阅：两侧记录一起删（已下载的文件、已推送的飞牛歌单都不动） */
-async function removeRow(row) {
-  if (!row || busyKey.value) return
-  if (!confirm(`删除「${row.name}」？两侧任务记录都会删掉。已下载的文件和飞牛歌单里的歌不受影响。`)) return
+async function removeRow(row, confirmed = false) {
+  if (!row || busyKey.value || !confirmed) return false
   busyKey.value = `${row.key}:remove`
   try {
     const jobs = []

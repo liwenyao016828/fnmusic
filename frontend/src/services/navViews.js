@@ -26,6 +26,7 @@
 export const NAV_GROUPS = [
   { id: 'listen', name: '听' },
   { id: 'manage', name: '管' },
+  { id: 'watch', name: '控制台' },
   { id: 'config', name: '配置' },
 ]
 
@@ -113,6 +114,13 @@ export const VIEWS = [
       { id: 'playlist', name: '歌单导入', short: '歌单', desc: '粘贴歌单链接，整单解析后批量下载' },
       { id: 'autodl', name: '自动记录', short: '记录', desc: '收藏 / 播放触发的自动下载流水' },
     ],
+  },
+  {
+    id: 'activity',
+    name: '控制台',
+    short: '控制台',
+    group: 'watch',
+    desc: '查看最近的下载、同步、音质替换、音源测速和运行异常',
   },
   {
     id: 'sources',

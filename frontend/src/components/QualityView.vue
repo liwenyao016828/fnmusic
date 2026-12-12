@@ -299,10 +299,11 @@
               （其中后台自动补强 {{ qAutoCount }} 条）
             </span>
           </div>
-          <div class="mt-1.5 overflow-hidden rounded-[12px] border border-[var(--ys-border)] bg-white">
+          <div class="mt-1.5 overflow-hidden rounded-[12px] border border-[var(--ys-border)] bg-white" data-hl-group="qual">
             <div
               v-for="(r, i) in qRecords"
               :key="i"
+              :data-hl="hlAttr('qual', qualityRowKey(r))"
               class="flex items-center gap-2 border-b border-[var(--ys-border)] px-3 py-2 last:border-b-0"
             >
               <span
@@ -386,6 +387,7 @@ import { ok as notifyOk, fail as notifyFail } from '../services/feedback'
 import { loadPref, savePref } from '../services/prefs'
 import { notifyTidyProgress } from '../services/tidyProgress'
 import { fmtWhen } from '../services/libraryView'
+import { hlAttr, qualityRowKey } from '../services/rowHighlight.js'
 
 /** 页面提示统一走全局 feedback（右下角浮层），与原整理页同一口径 */
 function flash(msg, isError = false) {

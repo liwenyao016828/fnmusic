@@ -60,6 +60,12 @@ fi
 
 mkdir -p "$DEV_DATA_DIR" "$DEV_MUSIC_DIR"
 
+# 开发曲库在仓库目录里（默认 <repo>/.dev/music），不在飞牛的 /vol1 卷上。
+# 路径守卫（backend/pkg/nas/pathguard.go）默认只放行 /vol1..16、/media、/mnt，
+# 不显式授权这个目录时「补全整理 / 曲库扫描」这类接口会一律 403 ——
+# 详见 docs/ui-audit-2026-12-08.md §六·C。用户自己设了 FN_ALLOWED_ROOTS 就以用户为准。
+export FN_ALLOWED_ROOTS="${FN_ALLOWED_ROOTS:-$DEV_MUSIC_DIR}"
+
 # ── 3. 准备开发数据目录（复用正式实例的音源配置，但改掉目录指向）──
 PROD_CONFIG="/vol1/@appdata/fn-lx-player/data/config.json"
 DEV_CONFIG="$DEV_DATA_DIR/config.json"

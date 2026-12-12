@@ -175,8 +175,11 @@
            ⚠️ 分组标题不再用「10px 加粗 + 0.14em 字距」的英文小标题写法：
            中文这么排会碎成一条虚线，改成 11px 常规灰即可。 -->
       <nav class="no-scrollbar min-h-0 flex-1 space-y-5 overflow-y-auto px-2 py-4" aria-label="主导航">
-        <div v-for="g in navGroups" :key="g.id">
-          <div class="sb-collapse"><p class="sb-collapse-inner mb-1.5 px-2.5 text-[11px] font-medium text-[var(--ys-text-aux)]">{{ g.name }}</p></div>
+        <div v-for="g in navGroups" :key="g.id"
+          :class="groupTitleHidden(g) ? '-mx-2 border-t border-[var(--ys-border)] px-2 pt-4' : ''">
+          <!-- 分组标题与组内唯一条目同名时（「控制台」组只有「控制台」一页）不重复印两遍，
+               用一条细分割线代替标题，读起来是「另一个分区」而不是「目录里的目录」。 -->
+          <div v-if="!groupTitleHidden(g)" class="sb-collapse"><p class="sb-collapse-inner mb-1.5 px-2.5 text-[11px] font-medium text-[var(--ys-text-aux)]">{{ g.name }}</p></div>
           <div class="space-y-0.5">
             <button
               v-for="item in g.items"
@@ -623,6 +626,7 @@
           <DownloadHub class="h-full" :active-source="activeSourceMeta" segment="autodl" />
         </template>
 
+        <template #view-activity><ActivityView /></template>
         <template #view-sources>
           <SourceManager
             @source-changed="onSourceChanged"
@@ -712,7 +716,7 @@
             <button
               @click="showMoreDrawer = true"
               title="更多"
-              aria-label="更多（下载 / 音源 / 账号 / 系统）"
+              aria-label="更多（下载 / 控制台 / 音源 / 账号 / 系统）"
               :aria-expanded="showMoreDrawer"
               :class="[
                 'relative flex flex-1 flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors',
@@ -1008,6 +1012,7 @@ import QualityView from './components/QualityView.vue'
 import OrganizeView from './components/OrganizeView.vue'
 import PushManager from './components/PushManager.vue'
 import DownloadHub from './components/DownloadHub.vue'
+import ActivityView from './components/ActivityView.vue'
 import ApiModal from './components/ApiModal.vue'
 import AssistantDrawer from './components/AssistantDrawer.vue'
 import DisclaimerModal from './components/DisclaimerModal.vue'
@@ -1328,7 +1333,7 @@ function openDisclaimer(force = false) {
 // 3480 行巨型组件）被拆平 —— 高频功能（下载队列、订阅）升为顶层视图，8 视图按
 // 「听 / 管 / 配置」分组呈现。顺序 = 侧栏顺序 = 手指左右滑动的顺序（swipeOrderList 读它）。
 // 图标按 id 在这里登记 —— navViews.js 是纯数据，不 import 组件。
-const NAV_ICONS = { search: Compass, library: Library, tidy: Wand2, push: Send, download: Download, sources: Cpu, accounts: UserRound, system: Settings }
+const NAV_ICONS = { search: Compass, library: Library, tidy: Wand2, push: Send, download: Download, activity: History, sources: Cpu, accounts: UserRound, system: Settings }
 /** 页内分段的图标（顶层页有自己的图标，段位单独一套） */
 // 用户 2026-10-26：「下载-歌单更名为歌单导入，图标也修改下」——原来的 ListOrdered（三横线带序号的清单）
 // 看起来像「有序列表」而不是「往队列里加东西」，换成 ListPlus（清单 + 加号），
@@ -1357,11 +1362,20 @@ const currentViewDesc = computed(() => {
   return seg?.desc || view.desc || ''
 })
 
-/** 桌面侧栏：按「听 / 管 / 配置」分组（分组只影响呈现，id 与深链不变） */
+/** 桌面侧栏：按「听 / 管 / 控制台 / 配置」分组（分组只影响呈现，id 与深链不变） */
 const navGroups = NAV_GROUPS.map((g) => ({
   ...g,
   items: viewsOfGroup(g.id).map((v) => ({ ...v, icon: NAV_ICONS[v.id] })),
 }))
+
+/**
+ * 组名与组里唯一那条视图同名时，侧栏不再印第二遍标题（「控制台」组就是这种情况：
+ * 2026-12-11 用户把原来的「看」组改名「控制台」，条目的视图名也叫控制台）。
+ * 组结构不变，只是那一节改用分割线起头。
+ */
+function groupTitleHidden(g) {
+  return g.items.length === 1 && g.items[0].name === g.name
+}
 
 /**
  * 订阅任务的导航徽标（2026-10-29 用户：订阅状态显示在「订阅更新」那一项上，
@@ -1768,12 +1782,8 @@ async function playSong(songOrPayload, { exactVersion = false } = {}) {
     // 官方协议负责搜索 / 榜单 / 歌单 / 歌词（后端内置，免脚本）；
     // 只有「把歌曲解析成可播放直链」这一步需要 LX 协议。所以这里只拦播放，不拦浏览。
     //
-    // ⚠️ 确认框只问「要不要去导入」，**不解释机制** —— 用户在这一步需要的是选择，
-    // 不是「LX 协议 vs 官方协议」的科普（那是日志/文档的事，见 HANDOVER §3.3.3）。
-    const go = confirm('还没有可用的音源，无法播放。\n\n现在去「音源管理」导入一个吗？')
-    if (go) {
-      goView('sources')
-    }
+    // 没有可用音源时直接前往管理入口，避免依赖 iframe 可能吞掉的原生 confirm。
+    goView('sources')
     return
   }
 

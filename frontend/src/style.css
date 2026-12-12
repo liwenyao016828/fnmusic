@@ -1742,3 +1742,38 @@ input[type="search"]::-webkit-search-results-decoration {
   appearance: none;
   display: none;
 }
+/* ══════════════ 控制台 → 跳转后定位闪烁（2026-12-11 用户请求 #1）
+   「近期活动,点击的每个活动,在跳转后,增加一个动效表明是哪条日志或者记录等.」
+   由 services/rowHighlight.js 给命中的那一行加上 `.ys-row-flash`：
+
+   · 用 outline 而不是 border —— 行本身有 1px 边框（表格行甚至只有分割线），
+     换成 border 会让整行内容抖一下；outline 不占布局。
+   · 底色用品牌浅蓝（--ys-accent-100-rgb），跟「选中行」的浅底同色系，
+     但只闪 2 次，不会和真正的选中态混淆。
+   · 动画结束由 JS 摘掉 class（FLASH_MS），这里只负责「怎么闪」。
+   · 减弱动效下退成静态的一圈高亮，不做呼吸。 */
+.ys-row-flash {
+  animation: ys-row-flash 1400ms cubic-bezier(0.22, 1, 0.36, 1) 2;
+  border-radius: 10px;
+}
+@keyframes ys-row-flash {
+  0%,
+  55% {
+    background-color: rgb(var(--ys-accent-100-rgb) / 0.85);
+    outline: 2px solid rgb(var(--ys-accent-500-rgb) / 0.5);
+    outline-offset: -2px;
+  }
+  100% {
+    background-color: transparent;
+    outline: 2px solid rgb(var(--ys-accent-500-rgb) / 0);
+    outline-offset: -2px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ys-row-flash {
+    animation: none !important;
+    background-color: rgb(var(--ys-accent-100-rgb) / 0.85);
+    outline: 2px solid rgb(var(--ys-accent-500-rgb) / 0.5);
+    outline-offset: -2px;
+  }
+}

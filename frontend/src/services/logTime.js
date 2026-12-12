@@ -115,6 +115,18 @@ export function fmtLocalDateTime(v, opts = {}) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${hm}`
 }
 
+/** 用于近期活动。完整本地时间可由 fmtLocalDateTime 提供。 */
+export function fmtRelativeTime(value, now = Date.now()) {
+  const at = tsOf(value)
+  if (!at) return ''
+  const elapsed = now - at
+  const distance = Math.abs(elapsed)
+  if (distance < 60000) return '刚刚'
+  const units = [[86400000, '天'], [3600000, '小时'], [60000, '分钟']]
+  const [size, label] = units.find(([size]) => distance >= size)
+  return `${Math.floor(distance / size)} ${label}${elapsed < 0 ? '后' : '前'}`
+}
+
 /**
  * 运行日志条目的显示时间：优先用带时区的 RFC3339 `time` 字段，
  * 只有旧客户端 / 旧数据的 `at`（HH:MM:SS）兜底原样显示。

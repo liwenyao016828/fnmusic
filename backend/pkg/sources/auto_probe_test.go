@@ -228,6 +228,10 @@ func TestAutoProbeStatusAfterRun(t *testing.T) {
 	if !strings.HasPrefix(st.LastRunAt, "2026-12-06 12:00") {
 		t.Fatalf("last_run_at 应是这一轮的时间，得到 %q", st.LastRunAt)
 	}
+	// 墙钟字段在 UTC 机器上差 8 小时，界面靠毫秒时间戳还原绝对时刻。
+	if st.LastRunAtMS != now.UnixMilli() {
+		t.Fatalf("last_run_at_ms 应是这一轮的绝对时刻，得到 %d（want %d）", st.LastRunAtMS, now.UnixMilli())
+	}
 }
 
 func TestProbeTrackCoversEveryPlatform(t *testing.T) {

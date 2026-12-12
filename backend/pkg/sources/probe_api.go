@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // ── 测速上报 / 成绩单 / 启用池整批写入（2026-12-02）────────────────────
@@ -63,8 +64,8 @@ func (m *Manager) HandleProbeReport(w http.ResponseWriter, r *http.Request) {
 
 // HandleProbeStats 回成绩单。
 //
-//	GET /api/sources/probe/stats?days=1       只看今天（每日重排用的就是这个窗口）
-//	GET /api/sources/probe/stats?days=7       最近七天
+//	GET /api/sources/probe/stats?days=1       最新有记录的服务端日期（每日重排默认用这个窗口）
+//	GET /api/sources/probe/stats?days=7       最近七个有记录的服务端日期
 func (m *Manager) HandleProbeStats(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	if r.Method != http.MethodGet {
@@ -78,7 +79,9 @@ func (m *Manager) HandleProbeStats(w http.ResponseWriter, r *http.Request) {
 			days = n
 		}
 	}
-	scores := m.probeStats().Score(days)
+	rep := m.probeStats().report(days)
+	scores, latestDay := rep.Scores, rep.LatestDay
+	now := time.Now()
 
 	cfg := m.cfgMgr.Get()
 	names := make(map[string]string, len(cfg.CustomSources))
@@ -103,6 +106,10 @@ func (m *Manager) HandleProbeStats(w http.ResponseWriter, r *http.Request) {
 		if len(recommend) >= top {
 			break
 		}
+		// 今天没测的源不参与推荐（成绩单里照样有它，见 report 的注释）。
+		if s.Samples <= 0 {
+			continue
+		}
 		if _, ok := names[s.ID]; ok {
 			recommend = append(recommend, s.ID)
 		}
@@ -111,10 +118,24 @@ func (m *Manager) HandleProbeStats(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
 		"code": 200,
 		"data": map[string]interface{}{
-			"days":      days,
-			"items":     scores,
-			"recommend": recommend,
-			"active":    cfg.ActiveIDs(),
+			"days":         days,
+			"latest_day":   latestDay,
+			"server_today": dayKey(now),
+			"server_zone":  now.Format("UTC-07:00"),
+			"items":        scores,
+			"recommend":    recommend,
+			// 全账累计 + 逐日总量（2026-12-11 用户：成绩单要记累计 x/y，并给控制台画图）
+			"totals": map[string]interface{}{
+				"ok":        rep.TotalOK,
+				"fail":      rep.TotalFail,
+				"samples":   rep.TotalOK + rep.TotalFail,
+				"rate":      smoothedRate(rep.TotalOK, rep.TotalFail),
+				"days":      len(rep.Days),
+				"first_day": rep.FirstDay,
+				"last_day":  rep.LastDay,
+			},
+			"daily":  rep.Days,
+			"active": cfg.ActiveIDs(),
 			// auto 是「服务端自己测速」的现场（2026-12-06）：界面上要能看出
 			// 成绩单是页面测出来的还是服务端测出来的，以及上一轮什么时候跑的。
 			"auto": map[string]interface{}{

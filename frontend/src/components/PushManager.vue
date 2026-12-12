@@ -176,9 +176,12 @@
                 v-if="subSelected.size"
                 class="ys-btn ys-btn-sm ys-btn-danger"
                 :disabled="subDeleting"
-                title="删除选中的订阅：两侧任务记录一起删；已下载的文件和飞牛歌单里的歌不受影响"
+                title="只删除选中订阅的两侧任务记录；不删除已下载文件或飞牛歌单中的歌曲"
                 @click="batchRemoveRows"
-              >{{ subDeleting ? '删除中…' : `删除（${subSelected.size}）` }}</button>
+              >{{ subDeleting ? '删除中…' : removeArmKey === '__batch__' ? `确认删除 ${subSelected.size} 条？` : `删除（${subSelected.size}）` }}</button>
+              <p v-if="removeArmKey === '__batch__'" class="w-full text-[11px] leading-snug text-rose-700" role="status">
+                将删除选中 {{ subSelected.size }} 条订阅的两侧任务记录；不会删除已下载文件或飞牛歌单中的歌曲。5 秒内再点一次确认。
+              </p>
             </template>
             <button
               v-else
@@ -336,7 +339,7 @@
                 <span class="h-1.5 w-1.5 rounded-full" :class="row.fnos ? 'bg-emerald-600' : 'bg-[var(--ys-line-strong)]'"></span>
                 同步到飞牛歌单
               </button>
-              <span class="ml-auto flex items-center gap-2">
+              <div class="ml-auto flex flex-wrap items-center justify-end gap-2">
                 <button
                   v-if="row.fnos"
                   class="text-[10.5px] text-[var(--ys-text-aux)] transition-colors hover:text-[var(--ys-text)] disabled:opacity-50"
@@ -351,11 +354,14 @@
                 >设置</button>
                 <button
                   class="text-[10.5px] text-[var(--ys-danger)] transition-colors hover:underline disabled:opacity-40"
-                  :disabled="runAllBusy"
-                  title="删除这条订阅：两侧任务记录一起删；已下载的文件和飞牛歌单里的歌不受影响"
-                  @click.stop="removeRow(row)"
-                >删除</button>
-              </span>
+                  :disabled="runAllBusy || subDeleting"
+                  title="删除这条订阅：只删两侧任务记录；已下载的文件和飞牛歌单里的歌都不受影响"
+                  @click.stop="requestRemoveRow(row)"
+                >{{ removeArmKey === row.key ? '确认删除？' : '删除' }}</button>
+                <p v-if="removeArmKey === row.key" class="w-full text-[10px] leading-snug text-rose-700" role="status">
+                  将删除「{{ row.name }}」两侧任务记录；不会删除已下载文件或飞牛歌单中的歌曲。5 秒内再点一次确认。
+                </p>
+              </div>
             </div>
 
             <!--
@@ -550,16 +556,16 @@
             <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5">
               <div class="flex min-w-0 flex-wrap items-baseline gap-x-2">
                 <h3 id="push-history-title" class="text-sm font-semibold text-[var(--ys-text)]">飞牛同步历史</h3>
-                <span v-if="pushRuns.length" class="text-xs text-[var(--ys-text-muted)]">最近 {{ pushRuns.length }} 次</span>
+                <span v-if="pushRuns.length" class="text-xs text-[var(--ys-text-muted)]">最近 {{ pushRuns.length }} 次<template v-if="pushRunCollapsed.length < visiblePushRuns.length"> · 合并为 {{ pushRunCollapsed.length }} 条</template></span>
               </div>
               <div v-if="pushRuns.length" class="flex flex-wrap items-center gap-1">
                 <button
-                  v-if="pushRunAttentionCount || pushRunOnlyAttention"
+                  v-if="pushRunAttentionRows || pushRunOnlyAttention"
                   class="min-h-10 rounded-lg px-2.5 text-xs font-medium"
                   :class="pushRunOnlyAttention ? 'bg-amber-100 text-amber-900' : 'text-amber-800 hover:bg-amber-50'"
                   :aria-pressed="pushRunOnlyAttention"
                   @click="setPushRunFilter(!pushRunOnlyAttention)"
-                >仅看需关注（{{ pushRunAttentionCount }}）</button>
+                >仅看需关注（{{ pushRunAttentionRows }}）</button>
                 <button
                   class="min-h-10 rounded-lg px-2.5 text-xs text-[var(--ys-text-muted)] hover:bg-[var(--ys-surface-hover)] disabled:opacity-50"
                   :disabled="clearingRuns"
@@ -594,9 +600,10 @@
           </div>
           <p v-if="!pushRuns.length" class="px-5 py-6 text-center text-xs text-[var(--ys-text-muted)]">执行「同步到飞牛歌单」后，这里会显示时间和结果。</p>
           <p v-else-if="!visiblePushRuns.length" class="px-5 py-6 text-center text-xs text-[var(--ys-text-muted)]">最近 {{ pushRuns.length }} 次没有需要关注的记录。</p>
-          <div v-else class="max-h-[min(260px,45dvh)] divide-y divide-[var(--ys-border)] overflow-y-auto">
+          <div v-else class="max-h-[min(260px,45dvh)] divide-y divide-[var(--ys-border)] overflow-y-auto" data-hl-group="push">
             <article
-              v-for="r in visiblePushRuns" :key="r.id"
+              v-for="r in pushRunCollapsed" :key="r.id"
+              :data-hl="hlAttr('push', r.id)"
               class="flex items-start gap-2.5 px-4 py-3 sm:px-5"
               :class="pushRunManage && (pushRunSelected.has(r.id) ? 'cursor-pointer bg-[var(--ys-accent-soft)]' : 'cursor-pointer hover:bg-[var(--ys-surface-hover)]')"
               @click="onPushRunClick(r, $event)"
@@ -610,6 +617,7 @@
                 <div class="flex flex-wrap items-center gap-x-2 gap-y-1.5">
                   <h4 class="min-w-0 text-[13px] font-semibold text-[var(--ys-text)] [overflow-wrap:anywhere]">{{ r.name }}</h4>
                   <span class="shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium" :class="pushRunToneClass(r.tone)">{{ r.status }}</span>
+                  <span v-if="r.repeat > 1" class="shrink-0 rounded-full bg-[var(--ys-surface-sunken)] px-2 py-0.5 text-[11px] text-[var(--ys-text-muted)]" :title="`这 ${r.repeat} 次结果相同，最早一次 ${r.since}`">连续 {{ r.repeat }} 次</span>
                   <div class="flex w-full flex-wrap items-center gap-x-2 text-xs text-[var(--ys-text-muted)] sm:ml-auto sm:w-auto">
                     <time v-if="r.time.datetime" class="tabular-nums" :datetime="r.time.datetime" :title="r.time.exact">{{ r.time.text }}</time>
                     <span v-else>时间未知</span>
@@ -617,7 +625,7 @@
                   </div>
                 </div>
                 <p class="mt-1.5 text-[13px] leading-relaxed [overflow-wrap:anywhere]" :class="r.tone === 'failed' ? 'text-rose-700' : 'text-[var(--ys-text-secondary)]'">{{ r.summary }}</p>
-                <div v-if="r.action || r.attention && subscriptionForRun(r) || r.details.length || r.warnings.length || r.unmatched.length" class="mt-0.5 flex flex-wrap items-center gap-x-4">
+                <div v-if="r.action || r.attention && subscriptionForRun(r) || r.hasDetails" class="mt-0.5 flex flex-wrap items-center gap-x-4">
                   <button
                     v-if="r.action"
                     class="min-h-9 text-xs font-medium text-[var(--ys-accent-strong)] hover:underline"
@@ -629,20 +637,31 @@
                     @click.stop="openRunSubscription(r)"
                   >查看订阅</button>
                   <button
-                    v-if="r.details.length || r.warnings.length || r.unmatched.length"
+                    v-if="r.hasDetails"
                     class="min-h-9 text-xs text-[var(--ys-text-muted)] hover:underline"
                     :aria-expanded="expandedRunId === r.id"
                     @click.stop="expandedRunId = expandedRunId === r.id ? '' : r.id"
                   >{{ expandedRunId === r.id ? '收起详情' : '查看详情' }}</button>
                 </div>
                 <div v-if="expandedRunId === r.id" class="mt-1 space-y-2 rounded-lg bg-[var(--ys-surface-sunken)] px-3 py-2.5 text-xs leading-relaxed [overflow-wrap:anywhere]" @click.stop>
-                  <p v-for="warning in r.warnings" :key="warning" class="text-amber-800">{{ warning }}</p>
-                  <ul v-if="r.unmatched.length" class="list-disc space-y-1 pl-4 text-[var(--ys-text-secondary)]">
-                    <li v-for="(item, i) in r.unmatched.slice(0, 5)" :key="i">{{ [item.name || '未命名曲目', item.artist, item.reason].filter(Boolean).join(' · ') }}</li>
-                    <li v-if="r.unmatched.length > 5" class="text-[var(--ys-text-muted)]">另有 {{ r.unmatched.length - 5 }} 首未匹配</li>
-                  </ul>
-                  <div v-if="r.details.length" class="flex flex-wrap gap-x-4 gap-y-1 text-[var(--ys-text-muted)]">
-                    <span v-for="detail in r.details" :key="detail">{{ detail }}</span>
+                  <!--
+                    详情按「实际改动 / 需要留意 / 手动调整 / 无效果 / 重复已存在 / 本次统计」分组，
+                    免得「改了歌单的」「只是重复的」「压根没生效的」混在一行灰字里看不清。
+                  -->
+                  <div v-for="group in r.groups" :key="group.key" class="space-y-1">
+                    <p v-if="group.title" class="text-[11px] font-semibold" :class="runGroupTitleClass(group.tone)">{{ group.title }}</p>
+                    <ul v-if="group.lines.length" class="space-y-0.5">
+                      <li v-for="(line, li) in group.lines" :key="`${group.key}-line-${li}`" class="flex gap-1.5" :class="runGroupLineClass(group.tone)">
+                        <span aria-hidden="true" class="mt-[6px] h-1 w-1 shrink-0 rounded-full" :class="runGroupDotClass(group.tone)"></span>
+                        <span>{{ line }}</span>
+                      </li>
+                    </ul>
+                    <ul v-if="group.entries.length" class="list-disc space-y-1 pl-4 text-[var(--ys-text-secondary)]">
+                      <li v-for="(entry, ei) in group.entries" :key="`${group.key}-entry-${ei}`">
+                        {{ entry.title }}<span v-if="entry.detail" class="text-[var(--ys-text-muted)]"> · {{ entry.detail }}</span>
+                      </li>
+                      <li v-if="group.more" class="text-[var(--ys-text-muted)]">{{ group.more }}</li>
+                    </ul>
                   </div>
                 </div>
               </div>
@@ -798,6 +817,7 @@ import { fail, describeError } from '../services/userMsg'
 import { ok as flashOk, warn as flashWarn, fail as flashFail } from '../services/feedback'
 import { fail as flashErrorText } from '../services/userMsg'
 import { navigateTo } from '../services/navBus'
+import { hlAttr } from '../services/rowHighlight.js'
 import { loadBool, savePref } from '../services/prefs'
 import {
   SUBSCRIBE_INTERVAL_MINUTES,
@@ -1275,6 +1295,7 @@ function exitSubSelect() {
 }
 
 function toggleSubSelect(key) {
+  resetRemoveArm()
   const next = new Set(subSelected.value)
   if (next.has(key)) next.delete(key)
   else next.add(key)
@@ -1282,6 +1303,7 @@ function toggleSubSelect(key) {
 }
 
 function toggleAllSubs() {
+  resetRemoveArm()
   subSelected.value = subAllSelected.value
     ? new Set()
     : new Set(subscriptions.value.map((r) => r.key))
@@ -1312,7 +1334,16 @@ async function batchRemoveRows() {
   if (runAllBusy.value) { flashWarn('全部执行进行中，跑完再删'); return }
   const rows = subscriptions.value.filter((r) => subSelected.value.has(r.key))
   if (!rows.length) { flashWarn('还没有勾选订阅'); return }
-  if (!confirm(`删除选中的 ${rows.length} 条订阅？两侧任务记录都会删掉。已下载的文件和飞牛歌单里的歌不受影响。`)) return
+  const selectionKey = rows.map((row) => row.key).sort().join('|')
+  if (removeArmKey.value !== '__batch__' || batchArmSelection.value !== selectionKey) {
+    resetRemoveArm()
+    removeArmKey.value = '__batch__'
+    batchArmSelection.value = selectionKey
+    removeArmTimer = setTimeout(resetRemoveArm, 5000)
+    return
+  }
+  resetRemoveArm()
+  batchArmSelection.value = ''
 
   subDeleting.value = true
   let okCount = 0
@@ -1471,10 +1502,30 @@ async function createAccountSubscription() {
 
 // ── 飞牛同步历史：先读结果，管理动作按需出现 ──
 const pushRunViews = computed(() => pushRuns.value.map(summarizePushRun))
-const pushRunAttentionCount = computed(() => pushRunViews.value.filter((r) => r.attention).length)
 const pushRunOnlyAttention = ref(false)
 const visiblePushRuns = computed(() => pushRunOnlyAttention.value
   ? pushRunViews.value.filter((r) => r.attention) : pushRunViews.value)
+// 同一订阅反复出现一模一样的结果（典型：每天定时跑一次、每天同一条失败），
+// 列表里折叠成一行并标出连续次数与最早一次 —— 否则「最近 14 次」全是同一条错误。
+// 管理模式下不折叠，因为勾选要落到具体记录上。
+const pushRunCollapsed = computed(() => {
+  const list = visiblePushRuns.value
+  if (pushRunManage.value) return list.map((r) => ({ ...r, repeat: 1 }))
+  const out = []
+  for (const r of list) {
+    const sig = `${r.name}|${r.status}|${r.tone}|${r.summary}`
+    const prev = out[out.length - 1]
+    if (prev && prev.sig === sig) {
+      prev.repeat += 1
+      prev.since = r.time.text
+      continue
+    }
+    out.push({ ...r, sig, repeat: 1, since: r.time.text })
+  }
+  return out
+})
+// 需要关注的行数按「折叠后」算：14 条同样的失败只算 1 件要处理的事。
+const pushRunAttentionRows = computed(() => pushRunCollapsed.value.filter((r) => r.attention).length)
 const expandedRunId = ref('')
 const pushRunManage = ref(false)
 const pushRunSelected = ref(new Set())
@@ -1484,6 +1535,23 @@ const allPushRunsSelected = computed(() =>
 function pushRunToneClass(tone) {
   return tone === 'failed' ? 'bg-rose-50 text-rose-700'
     : tone === 'warning' ? 'bg-amber-50 text-amber-800' : 'bg-green-100 text-green-800'
+}
+
+// 详情分组的配色：改动用绿色、需要留意的用琥珀色、其余（无效果 / 已存在 / 统计）走弱化色。
+function runGroupTitleClass(tone) {
+  if (tone === 'change') return 'text-emerald-700'
+  if (tone === 'warn') return 'text-amber-800'
+  return 'text-[var(--ys-text-muted)]'
+}
+function runGroupLineClass(tone) {
+  if (tone === 'change') return 'text-[var(--ys-text-secondary)]'
+  if (tone === 'warn') return 'text-amber-800'
+  return 'text-[var(--ys-text-muted)]'
+}
+function runGroupDotClass(tone) {
+  if (tone === 'change') return 'bg-emerald-600'
+  if (tone === 'warn') return 'bg-amber-600'
+  return 'bg-[var(--ys-line-strong)]'
 }
 function setPushRunFilter(onlyAttention) {
   pushRunOnlyAttention.value = onlyAttention
@@ -1548,6 +1616,28 @@ watch(visiblePushRuns, (runs) => {
  */
 const clearingRuns = ref(false)
 
+// 删除订阅采用与清除历史一致的就地两步确认，兼容禁用 allow-modals 的 WebView。
+const removeArmKey = ref('')
+const batchArmSelection = ref('')
+let removeArmTimer = 0
+function resetRemoveArm() {
+  removeArmKey.value = ''
+  batchArmSelection.value = ''
+  clearTimeout(removeArmTimer)
+}
+function requestRemoveRow(row) {
+  if (subDeleting.value || runAllBusy.value) return
+  batchArmSelection.value = ''
+  if (removeArmKey.value !== row.key) {
+    resetRemoveArm()
+    removeArmKey.value = row.key
+    removeArmTimer = setTimeout(resetRemoveArm, 5000)
+    return
+  }
+  resetRemoveArm()
+  removeRow(row, true)
+}
+
 /**
  * 两步确认（取代 window.confirm）。
  *
@@ -1600,5 +1690,5 @@ onMounted(() => {
   // 引擎的 start() 由 App.vue 常驻调用；这里只补历史列表（辅助信息，轻拉一次）
   loadPushRuns()
 })
-onBeforeUnmount(() => clearTimeout(clearArmTimer))
+onBeforeUnmount(() => { clearTimeout(clearArmTimer); clearTimeout(removeArmTimer) })
 </script>

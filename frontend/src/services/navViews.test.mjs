@@ -41,11 +41,8 @@ function collectSources(dir) {
   return out
 }
 
-// 2026-10-29：整理页按「补全 / 修复 / 音质 / 快照」四段重排。
-// 「替换音质」上午被独立成顶层页、下午又被用户叫回去当分段，所以顶层视图**仍是 8 个**
-// —— 顺序就是用户看到的导航顺序：听（发现 / 曲库）→ 管（整理 / 订阅 / 下载）→ 配置（音源 / 账号 / 系统）。
-test('八个顶层视图，顺序 = 导航顺序 = 滑动顺序', () => {
-  assert.deepEqual(VIEW_IDS, ['search', 'library', 'tidy', 'push', 'download', 'sources', 'accounts', 'system'])
+test('顶层视图顺序与导航、滑动顺序一致', () => {
+  assert.deepEqual(VIEW_IDS, ['search', 'library', 'tidy', 'push', 'download', 'activity', 'sources', 'accounts', 'system'])
 })
 
 test('每个视图都有全名与窄屏短名（缺一个导航上就是空白按钮）', () => {

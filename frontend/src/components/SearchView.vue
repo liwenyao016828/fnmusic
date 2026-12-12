@@ -161,8 +161,9 @@
                     <button
                       class="shrink-0 rounded-full border border-[var(--ys-border)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--ys-text-muted)] transition-colors hover:border-rose-300 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-50"
                       :disabled="!!platformBusy"
-                      @click="disconnectPlatform(p)"
-                    >{{ platformBusy === p.id + ':disconnect' ? '登出中…' : '登出' }}</button>
+                      @click="requestDisconnectPlatform(p)"
+                    >{{ platformBusy === p.id + ':disconnect' ? '登出中…' : disconnectArmId === p.id ? '确认登出？' : '登出' }}</button>
+                    <p v-if="disconnectArmId === p.id" class="text-[10px] text-rose-700" role="status">将断开 {{ p.name }} 凭据，下次需重新扫码登录。5 秒内再点一次确认。</p>
                   </div>
 
                   <!-- 每日推荐（提示语收进 title） -->
@@ -533,7 +534,7 @@
       <div v-else class="flex min-h-0 flex-col" :class="currentMode === 'search' ? 'max-w-[1500px] mx-auto px-4 py-4 ys-bottom-clear sm:px-7 sm:py-6 space-y-3' : 'h-full'">
         <!-- 详情页要参与父 flex 的高度分配：固定 h-full 会在头部卡片较高时按整屏算高，
              把列表挤到只剩几行；flex-1 + min-h-0 才能让列表真正吃掉剩余空间。 -->
-        <template v-if="currentMode !== 'search'"><div class="mx-auto flex min-h-0 w-full max-w-[1500px] flex-1 flex-col gap-3 px-4 py-4 ys-bottom-clear-tight sm:px-7 sm:py-6">
+        <div :class="currentMode !== 'search' ? 'mx-auto flex min-h-0 w-full max-w-[1500px] flex-1 flex-col gap-3 px-4 py-4 ys-bottom-clear-tight sm:px-7 sm:py-6' : 'space-y-3'">
         <!-- 头部导航与批量操作工具栏 -->
         <div class="bg-white rounded-xl border border-[var(--ys-border)] p-3.5">
           <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-2.5">
@@ -660,7 +661,7 @@
         </div>
 
         <!-- 歌曲列表主体 -->
-        <div v-if="isLoadingDetail || isSearching" class="flex flex-col items-center justify-center py-20 text-gray-500">
+        <div v-if="isLoadingDetail || (isSearching && !activeSongList.length)" class="flex flex-col items-center justify-center py-20 text-gray-500">
           <Loader2 class="w-8 h-8 animate-spin text-emerald-600 mb-2" />
           <p class="text-xs">{{ isSearching ? '正在检索歌曲...' : '正在载入曲目列表...' }}</p>
           <!-- 流式搜索进度：第 1 批到货前后都给一句动态状态（源返回/超时数） -->
@@ -756,8 +757,12 @@
             </div>
           </div>
         </div>
+        <div v-if="isSearching && activeSongList.length" class="py-2 text-center text-[11px] text-gray-500">
+          {{ searchStatusText || '正在检索歌曲…' }}
+          <button v-if="streamState.active" class="ml-2 underline" @click="stopStreamSearch">停止搜索</button>
+        </div>
         <ListPager v-if="currentMode !== 'search'" class="ys-detail-pager shrink-0" label="歌单曲目分页" :page="detailPage" :page-size="detailPageSize" :total="activeSongList.length" @change-page="p => changeDisplayPage('detail', p)" @change-size="n => changeDisplaySize('detail', n)" />
-        </div></template>
+        </div>
 
         <!-- 底部留白由 ys-bottom-clear / ys-bottom-clear-tight（读 `--pb-clear`）统一负责：
              它只压缩列表可用高度，分页始终位于导航与播放条上方，不会像固定 h-full 那样上浮。 -->
@@ -961,7 +966,6 @@ import {
   qrCheckView,
   qrSessionView,
   shouldCloseAfterLogin,
-  disconnectConfirmText,
 } from '../services/qrLogin'
 import {
   playlistKey, findSubscription, subscribePlaylist, setSubscriptionEnabled, fnosReady,
@@ -1353,9 +1357,22 @@ function restartQr() {
   if (p) startPlatformLogin(p)
 }
 
+const disconnectArmId = ref('')
+let disconnectArmTimer = 0
+function requestDisconnectPlatform(p) {
+  if (disconnectArmId.value !== p.id) {
+    disconnectArmId.value = p.id
+    clearTimeout(disconnectArmTimer)
+    disconnectArmTimer = setTimeout(() => { disconnectArmId.value = '' }, 5000)
+    return
+  }
+  disconnectArmId.value = ''
+  clearTimeout(disconnectArmTimer)
+  disconnectPlatform(p)
+}
+
 /** 登出 = 断开本机凭据（下次要重新扫码）。歌单与账号状态就地清掉，不留幽灵数据 */
 async function disconnectPlatform(p) {
-  if (!confirm(disconnectConfirmText(p.name))) return
   platformBusy.value = p.id + ':disconnect'
   platformError.value = ''
   try {
@@ -2469,9 +2486,9 @@ async function runStreamSearch(q) {
     return false
   }
   if (!gotAny) {
-    // 全部源都超时 / 都空：如实一句话，别假装成功也别报错
+    // 有超时源时，无法判断这些源是否有匹配结果。
     loadError.value = timedOut
-      ? '各音源在预算时间内都没有返回结果，可稍后重试。'
+      ? `${timedOut} 个音源超时未返回（${st.timeouts.join(' / ')}），目前没有找到歌曲，可稍后重试。`
       : ''
   }
   return true
@@ -2740,6 +2757,7 @@ onUnmounted(() => {
   if (catResizeHandler) window.removeEventListener('resize', catResizeHandler)
   scrollEl.value?.removeEventListener('scroll', maybeLoadMore)
   stopQrPolling()
+  clearTimeout(disconnectArmTimer)
   // 在途的流式搜索一并停掉（页面常驻不卸载是常态，但防御性收口不亏）
   searchAbort.value?.abort()
 })

@@ -48,7 +48,7 @@
     <div
       v-if="!known"
       class="flex min-w-[160px] flex-1 items-center rounded-[var(--ys-radius-card)] border border-dashed border-[var(--ys-border)] px-2.5 py-1.5 text-[11px] text-[var(--ys-text-muted)]"
-    >这一类还没有扫描结论 · 先点上面的「扫描」</div>
+    >{{ error ? '进度读取失败，请点击刷新重试' : group === 'audio' ? '还没有音频扫描结论，请在修复清单中点击「扫描」' : '这一类还没有扫描结论，请先完成对应扫描' }}</div>
 
     <button
       type="button"

@@ -74,7 +74,8 @@
       <div class="pt-3 border-t border-gray-50">
         <div class="flex items-center justify-between mb-2">
           <span class="text-xs font-semibold text-gray-700">用量统计</span>
-          <button @click="resetUsage" class="text-[11px] text-gray-500 hover:text-rose-500">清空</button>
+          <button @click="requestResetUsage" class="text-[11px] text-gray-500 hover:text-rose-500">{{ usageArm ? '确认清空？' : '清空' }}</button>
+          <p v-if="usageArm" class="text-[11px] text-rose-700" role="status">将清空 AI 用量统计记录，不影响 AI 配置。5 秒内再点一次确认。</p>
         </div>
         <div class="grid grid-cols-2 md:grid-cols-4 gap-2">
           <div class="p-2.5 rounded-lg bg-[var(--ys-surface-sunken)] border border-[var(--ys-border)]">
@@ -111,7 +112,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { Sparkles, ChevronDown } from 'lucide-vue-next'
 import { AIAPI } from '../api/client'
 import InlineNotice from './InlineNotice.vue'
@@ -221,8 +222,21 @@ async function testAI() {
   }
 }
 
+const usageArm = ref(false)
+let usageArmTimer = 0
+onBeforeUnmount(() => clearTimeout(usageArmTimer))
+function requestResetUsage() {
+  if (!usageArm.value) {
+    usageArm.value = true
+    usageArmTimer = setTimeout(() => { usageArm.value = false }, 5000)
+    return
+  }
+  usageArm.value = false
+  clearTimeout(usageArmTimer)
+  resetUsage()
+}
+
 async function resetUsage() {
-  if (!confirm('确定清空用量统计？')) return
   try {
     await AIAPI.resetUsage()
     await loadAI()

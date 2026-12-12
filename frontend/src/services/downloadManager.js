@@ -22,6 +22,7 @@ import { platformName } from './libraryFields.js'
 import { fail, apiError } from './userMsg.js'
 import { loadBool, savePref } from './prefs.js'
 import { backendDownload } from './backendDownload.js'
+import { replacementMap } from './downloadTimeline.js'
 import { createProducerGate } from './producerGate.js'
 import {
   MIGRATION_FLAG,
@@ -259,6 +260,15 @@ function mapBackendItem(item) {
     // 一有占位任务在，所有后端任务都被挤到后面，看着就是「没按最新在前排」。
     // 这里换算成毫秒统一口径（小于 1e12 视为秒）。
     addedAt: toMillis(item.addedAt),
+    // updatedAt = 后端最后一次更新这条任务的时刻（**终态时就是结束时刻**，见
+    // backenddl/queue.go）。以前只给 success 暴露（藏在 completedAt 里），失败行只剩
+    // 提交时间可用 —— 界面只好写「11:00 前」，而那其实是提交时刻，不是失败时刻
+    // （请求 #3）。原样保留成毫秒字段，展示层用 services/downloadTimeline.js 取用。
+    updatedAt: toMillis(item.updatedAt),
+    // 终态时刻：成功 / 失败 / 停止都认 updatedAt；拿不到才退回提交时间（展示会标「约」）。
+    endedAt: (item.status === 'success' || item.status === 'failed' || item.status === 'stopped')
+      ? (toMillis(item.updatedAt) || toMillis(item.addedAt))
+      : 0,
     completedAt: item.status === 'success' ? (toMillis(item.updatedAt) || toMillis(item.addedAt)) : 0,
     autoRowKey: rowKeys.value[key] || t.autoRowKey || '',
     actualFormat: '',
@@ -268,6 +278,38 @@ function mapBackendItem(item) {
   if (t.status === 'success') markDownloaded(song, t.path)
   noteFinalState(t)
   return t
+}
+
+/**
+ * 标记「这条成功任务已经被盘上更新的版本替换掉了」。
+ *
+ * 后端队列只记「谁成功了」，不知道两条成功记录里哪条是新的 —— 但同一首歌
+ * （或同一个目标路径）有两条成功任务时，**时刻较晚的那条**就是把旧文件换下来的
+ * 那条（重新下载 / 音质升级 / 换源都会产生新任务，而不是原地改旧任务）。
+ * 判定规则在 services/downloadTimeline.js（纯函数，有单测），这里只负责落状态：
+ *   · `status` 由 success 改成 replaced —— 行会多一句「已被新版替换」，筛选与
+ *     动作按钮（重新下载 / 清除）也照常可用；累计口径见 completedCount。
+ *   · `replacedAt` / `replacedBy` 留在任务对象上，展示层直接读，不用再算一遍。
+ *
+ * 只在 syncTasks 里跑：每次队列刷新后重算一次，替换关系变了（新任务成功、
+ * 记录被清）就跟着变，不会留下粘住的旧标记。
+ */
+function applyReplaced(list) {
+  const rep = replacementMap(list)
+  for (const t of list) {
+    const key = String(t.clientId || t.id || '')
+    const hit = key ? rep.get(key) : null
+    if (hit) {
+      t.status = 'replaced'
+      t.replacedAt = hit.at
+      t.replacedBy = hit.byId
+    } else if (t.status === 'replaced') {
+      // 替换者被清了记录 / 又变回唯一一条：恢复成普通成功任务。
+      t.status = 'success'
+      t.replacedAt = 0
+      t.replacedBy = ''
+    }
+  }
 }
 
 function syncTasks() {
@@ -283,6 +325,7 @@ function syncTasks() {
     if (seen.has(p.clientId || p.id)) continue
     list.push(p)
   }
+  applyReplaced(list)
   tasks.value = list
   // 后台队列里已经出现的占位可以退休了（对象本身被 mapBackendItem 复用了）。
   if (provisional.value.some(p => seen.has(p.clientId || p.id))) {
@@ -315,10 +358,15 @@ const downloadingCount = countBy('downloading')
 const pausedCount = countBy('paused')
 const stoppedCount = countBy('stopped')
 const failedCount = countBy('failed')
-const completedCount = countBy('success')
+// 「已完成」= 成功 + 被替换：被替换的那条当年确实下成功了，只是盘上后来是更新的版本。
+// 计数可以合并（都算「下到过」），但**行上的状态字不能合并** —— 用户得看得出这一条
+// 现在盘上已经是新版本了（请求 #3）。replacedCount 单独给，给需要分开看的界面用。
+const completedCount = countBy('success', 'replaced')
+const replacedCount = countBy('replaced')
 const totalCount = computed(() => tasks.value.length)
 const recentSuccessRate = computed(() => {
-  const terminal = tasks.value.filter(t => ['success', 'failed', 'stopped'].includes(t.status)).slice(-50)
+  // replaced 也算「那次下成功了」：它当年确实写到了盘上，只是后来被新版覆盖。
+  const terminal = tasks.value.filter(t => ['success', 'failed', 'stopped', 'replaced'].includes(t.status)).slice(-50)
   if (!terminal.length) return 0
   return Math.round(terminal.filter(t => t.status === 'success').length * 100 / terminal.length)
 })
@@ -949,7 +997,8 @@ async function clearCompleted() {
 async function clearRecords() {
   // 只清已结束的记录；'downloading' / pending / paused 一概不碰，
   // 那是 clearAll 之外的「停止全部」语义，两者必须分开。
-  const ids = tasks.value.filter(t => ['success', 'failed', 'stopped'].includes(t.status)).map(t => t.id)
+  // replaced 也算「已结束」：它当年下成功了，只是被新版本换掉，记录同样该能清。
+  const ids = tasks.value.filter(t => ['success', 'failed', 'stopped', 'replaced'].includes(t.status)).map(t => t.id)
   return ids.length ? removeTasks(ids) : 0
 }
 
@@ -1224,6 +1273,10 @@ function slimTasks() {
     status: t.status,
     quality: t.quality,
     addedAt: t.addedAt,
+    // 终态时刻（权威 updatedAt，见 mapBackendItem）：给外层「最近动态」用，不参与持久化。
+    updatedAt: t.updatedAt || 0,
+    endedAt: t.endedAt || 0,
+    replacedAt: t.replacedAt || 0,
     path: t.path,
     autoRowKey: t.autoRowKey,
   }))
@@ -1249,6 +1302,7 @@ export const downloadManager = {
   stoppedCount,
   failedCount,
   completedCount,
+  replacedCount,
   totalCount,
   recentSuccessRate,
 

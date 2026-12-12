@@ -49,13 +49,13 @@ type Manager struct {
 	lastRankDay string // 已经重排过的日期（yyyy-mm-dd），同一天不重复动手
 
 	// ── 服务端自动测速（2026-12-06）──
-	// probeMu 保护下面四个字段：后台循环在写，/api/sources/probe/stats 在读。
-	probeMu       sync.Mutex
-	probing       bool
-	lastProbeAt   time.Time
-	lastProbeOK   int
-	lastProbeFail int
-	lastProbeErr  string
+	// probeMu 保护自动测速的调度状态与界面状态。
+	probeMu          sync.Mutex
+	probing          bool
+	lastProbeAt      time.Time // 本进程上次调度时间，重启后仍走开机等待流程。
+	lastProbe        autoProbeRound
+	lastProbeSkipped bool
+	lastProbeErr     string
 }
 
 func NewManager(cfgMgr *config.ConfigManager, _ interface{}, _ string) *Manager {

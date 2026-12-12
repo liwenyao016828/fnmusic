@@ -88,14 +88,22 @@ type AutoProbeOptions struct {
 	Now func() time.Time
 }
 
+type autoProbeRound struct {
+	At   time.Time `json:"at"`
+	OK   int       `json:"ok"`
+	Fail int       `json:"fail"`
+}
+
 // AutoProbeStatus 是给界面看的一轮结果（GET /api/sources/probe/stats 的 auto 字段）。
 type AutoProbeStatus struct {
-	Running    bool   `json:"running"`
-	LastRunAt  string `json:"last_run_at,omitempty"`
-	LastOK     int    `json:"last_ok"`
-	LastFail   int    `json:"last_fail"`
-	LastError  string `json:"last_error,omitempty"`
-	EveryHours int    `json:"every_hours,omitempty"`
+	Running     bool   `json:"running"`
+	LastRunAt   string `json:"last_run_at,omitempty"`
+	LastRunAtMS int64  `json:"last_run_at_ms,omitempty"` // Unix milliseconds
+	LastSkipped bool   `json:"last_skipped,omitempty"`
+	LastOK      int    `json:"last_ok"`
+	LastFail    int    `json:"last_fail"`
+	LastError   string `json:"last_error,omitempty"`
+	EveryHours  int    `json:"every_hours,omitempty"`
 }
 
 // StartAutoProbe 起后台循环，返回停止函数。
@@ -170,6 +178,7 @@ func (m *Manager) runAutoProbe(opt AutoProbeOptions, now time.Time) (ok, fail in
 	stats := m.probeStats()
 	hostDown := false
 	lastErr := ""
+	var results []autoProbeResult
 
 	for _, t := range targets {
 		if strings.TrimSpace(t.ID) == "" || strings.TrimSpace(t.Script) == "" {
@@ -193,16 +202,23 @@ func (m *Manager) runAutoProbe(opt AutoProbeOptions, now time.Time) (ok, fail in
 		} else {
 			ok++
 		}
-		stats.Record(t.ID, err == nil)
+		results = append(results, autoProbeResult{day: dayKey(time.Now()), id: strings.TrimSpace(t.ID), ok: err == nil})
+	}
+
+	round := autoProbeRound{At: now, OK: ok, Fail: fail}
+	if !hostDown && len(results) > 0 {
+		stats.recordAutoRound(round, results)
 	}
 
 	m.probeMu.Lock()
 	m.probing = false
 	m.lastProbeErr = lastErr
+	m.lastProbeSkipped = hostDown
 	if !hostDown {
 		m.lastProbeAt = now
-		m.lastProbeOK = ok
-		m.lastProbeFail = fail
+		if len(results) > 0 {
+			m.lastProbe = round
+		}
 	}
 	m.probeMu.Unlock()
 
@@ -210,7 +226,6 @@ func (m *Manager) runAutoProbe(opt AutoProbeOptions, now time.Time) (ok, fail in
 		log.Printf("[SOURCES] 自动测速跳过本轮：洛雪宿主没在跑（%s）", lastErr)
 		return 0, 0
 	}
-	stats.Flush() // 一轮结束时立刻落盘，不必等下一次节流窗口
 	if ok+fail > 0 {
 		log.Printf("[SOURCES] 自动测速完成：%d 个源，成功 %d，失败 %d，耗时 %s",
 			ok+fail, ok, fail, time.Since(started).Round(time.Second))
@@ -259,14 +274,20 @@ func probeLabel(t ProbeTarget) string {
 func (m *Manager) AutoProbeStatus() AutoProbeStatus {
 	m.probeMu.Lock()
 	defer m.probeMu.Unlock()
-	st := AutoProbeStatus{
-		Running:   m.probing,
-		LastOK:    m.lastProbeOK,
-		LastFail:  m.lastProbeFail,
-		LastError: m.lastProbeErr,
+	round := m.lastProbe
+	if round.At.IsZero() {
+		round = m.probeStats().lastAutoRound()
 	}
-	if !m.lastProbeAt.IsZero() {
-		st.LastRunAt = m.lastProbeAt.Format("2006-01-02 15:04:05")
+	st := AutoProbeStatus{
+		Running:     m.probing,
+		LastSkipped: m.lastProbeSkipped,
+		LastOK:      round.OK,
+		LastFail:    round.Fail,
+		LastError:   m.lastProbeErr,
+	}
+	if !round.At.IsZero() {
+		st.LastRunAt = round.At.Format("2006-01-02 15:04:05")
+		st.LastRunAtMS = round.At.UnixMilli()
 	}
 	return st
 }

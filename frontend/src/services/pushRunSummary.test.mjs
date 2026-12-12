@@ -58,3 +58,83 @@ test('同步历史的连接问题跳到相应入口，其他错误保留原始�
   assert.equal(other.action, null)
   assert.equal(other.summary, '读取目标歌单失败')
 })
+
+// 详情分组：实际改动 / 需要留意 / 手动调整 / 无效果 / 重复已存在 / 本次统计。
+const groupOf = (view, key) => view.groups.find((g) => g.key === key)
+
+test('详情把「实际改动」和「重复 / 已存在」分开，不再混在一起', () => {
+  const view = summarizePushRun({
+    ...run,
+    result: {
+      total: 40, matched: 30, added: 2, online_added: 3, expired: 1, already_present: 28,
+      local_matched: 4, online: 12, pushed_total: 31,
+    },
+  })
+  assert.deepEqual(groupOf(view, 'changes').lines, ['添加曲库歌曲 2 首', '添加在线歌曲 3 首', '移除过期 1 首'])
+  assert.deepEqual(groupOf(view, 'existing').lines, ['已在歌单 28 首（无需重复添加）', '本地曲库已有 4 首（无需重新下载）'])
+  assert.deepEqual(groupOf(view, 'facts').lines, ['源歌单 40 首', '匹配飞牛曲库 30 首', '以在线条目显示 12 首', '本任务已推送 31 首', '耗时 187 毫秒'])
+  // 有改动就不该再出现「没有写入歌单」。
+  assert.equal(groupOf(view, 'noop'), undefined)
+  // 旧字段照旧可用（ActivityView / 旧渲染都依赖它）。
+  assert.ok(view.details.includes('已在歌单 28 首'))
+  assert.ok(view.details.includes('耗时 187 毫秒'))
+})
+
+test('详情把「无效果」与「实际改动」区分开：没有写入时明说', () => {
+  const unchanged = summarizePushRun({ ...run, result: { total: 99, matched: 32, already_present: 32, skipped_manual: 2, online: 67 } })
+  assert.equal(unchanged.summary, '曲目无变化')
+  assert.equal(groupOf(unchanged, 'changes'), undefined)
+  assert.deepEqual(groupOf(unchanged, 'noop').lines, ['本次没有向歌单写入任何曲目'])
+  // 已在歌单（含重复）单独成组，不和「无效果」混。
+  assert.deepEqual(groupOf(unchanged, 'existing').lines, ['已在歌单 30 首（无需重复添加）'])
+  // 手动删过的歌：单独成组，并保留曲名。
+  const manual = summarizePushRun({
+    ...run,
+    result: { total: 10, matched: 6, already_present: 6, skipped_manual: 2, manual_removed: 2, manual_removed_titles: ['甲', '乙'], revived: 1, revived_titles: ['丙'] },
+  })
+  assert.deepEqual(groupOf(manual, 'manual').lines, [
+    '跳过已手动移除 2 首（按你的选择不再加回）',
+    '识别到你手动删除 2 首（以后不会再自动加回）',
+    '你自己加回 1 首（已恢复自动加回）',
+  ])
+  assert.deepEqual(groupOf(manual, 'manual').entries, [
+    { title: '甲', detail: '你手动删除' },
+    { title: '乙', detail: '你手动删除' },
+    { title: '丙', detail: '你手动加回' },
+  ])
+})
+
+test('详情把「需要留意」的警告与未匹配曲目列清楚', () => {
+  const missing = [
+    { name: '在线歌曲', online: true },
+    { name: '没有的歌', artist: '歌手', reason: '飞牛曲库和本地曲库都没有这首歌' },
+    { name: '另一个版本', artist: '歌手', source: 'local_version_diff', reason: '本地曲库里有一版，但时长差得多', local_path: '/music/另一个版本.flac', local_duration: 300, source_duration: 240 },
+  ]
+  const view = summarizePushRun({ ...run, result: { missing, online_warning: '在线条目写入失败' } })
+  const attention = groupOf(view, 'attention')
+  assert.equal(attention.tone, 'warn')
+  assert.deepEqual(attention.lines, ['在线条目 · 在线条目写入失败'])
+  assert.deepEqual(attention.entries, [
+    { title: '没有的歌', detail: '歌手 · 飞牛曲库和本地曲库都没有这首歌' },
+    { title: '另一个版本', detail: '歌手 · 本地是另一个版本（本地 300 秒 / 这首 240 秒） · 本地文件 另一个版本.flac' },
+  ])
+  // 未匹配超过 5 首时折成一行，避免详情面板被刷屏。
+  const many = summarizePushRun({
+    ...run,
+    result: { missing: Array.from({ length: 7 }, (_, i) => ({ name: `歌 ${i}` })) },
+  })
+  assert.equal(groupOf(many, 'attention').entries.length, 5)
+  assert.equal(groupOf(many, 'attention').more, '另有 2 首未匹配')
+})
+
+test('旧记录和预览记录不硬塞分组，详情按钮按需出现', () => {
+  const legacy = summarizePushRun(run)
+  assert.equal(legacy.summary, '旧记录未保存同步结果')
+  assert.deepEqual(legacy.groups, [])
+  assert.equal(legacy.hasDetails, false)
+  const preview = summarizePushRun({ ...run, result: { dry_run: true, total: 12, matched: 0, added: 4, online_added: 2 } })
+  assert.equal(preview.summary, '仅预览，未写入歌单')
+  assert.equal(groupOf(preview, 'changes'), undefined)
+  assert.deepEqual(groupOf(preview, 'noop').lines, ['仅预览，未写入歌单'])
+  assert.ok(preview.hasDetails)
+})

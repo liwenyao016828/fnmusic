@@ -65,8 +65,19 @@ func TestProbeStatsWindowKeepsRecentDays(t *testing.T) {
 	p.mu.Unlock()
 
 	today := p.Score(1)
-	if len(today) != 1 || today[0].ID != "custom_new" {
-		t.Fatalf("只看今天时不该算进三天前的账，得到 %v", today)
+	// 2026-12-11 用户：只要测过的音源都要在成绩单里 —— 三天前测过的 custom_old
+	// 今天没测也要出现，只是 Samples=0（前端显示「今天未测」），累计 1/10 仍可看。
+	if len(today) != 2 || today[0].ID != "custom_new" {
+		t.Fatalf("只看今天时窗口外的源也要在列，且今天有样本的排前面，得到 %v", today)
+	}
+	if today[1].ID != "custom_old" || today[1].Samples != 0 || today[1].TotalSamples != 10 || today[1].TotalOK != 1 {
+		t.Fatalf("窗口外的源应保留累计成绩，得到 %+v", today[1])
+	}
+	if got := today[1].LastDay; got != dayKey(now.AddDate(0, 0, -3)) {
+		t.Fatalf("应标出最近一次记录的日期，得到 %q", got)
+	}
+	if ids := p.TopIDs(1, 5); len(ids) != 1 || ids[0] != "custom_new" {
+		t.Fatalf("今天没测的源不该进推荐名单，得到 %v", ids)
 	}
 	week := p.Score(7)
 	if len(week) != 2 {
@@ -96,6 +107,18 @@ func TestProbeStatsTrimsAndPersists(t *testing.T) {
 	reloaded.mu.Unlock()
 	if days != probeKeepDays {
 		t.Fatalf("账本只该留 %d 天，得到 %d", probeKeepDays, days)
+	}
+
+	report := reloaded.report(1)
+	if len(report.Scores) != 1 || report.Scores[0].Samples != 1 || report.Scores[0].TotalSamples != 20 || report.Scores[0].TotalOK != 20 || report.TotalOK != 20 || len(report.Days) != probeKeepDays {
+		t.Fatalf("逐日记录裁剪后仍应保留累计次数，得到 %+v", report)
+	}
+	reloaded.mu.Lock()
+	reloaded.recordLocked(dayKey(base.AddDate(0, 0, 20)), "custom_a", 0, 1)
+	reloaded.mu.Unlock()
+	reloaded.Flush()
+	if got := LoadProbeStats(p.path).report(1); got.TotalOK != 20 || got.TotalFail != 1 || got.Scores[0].TotalSamples != 21 {
+		t.Fatalf("再次裁剪和重启后既不能重复累计，也不能丢计数，得到 %+v", got)
 	}
 
 	// 坏文件不该让音源页起不来：按空账本处理

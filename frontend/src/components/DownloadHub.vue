@@ -73,7 +73,7 @@
           还没有自动下载记录 —— 在飞牛音乐里收藏一首在线歌曲试试
         </p>
 
-        <div v-if="autoDownloadRecords.length" class="auto-download-records mt-1">
+        <div v-if="autoDownloadRecords.length" class="auto-download-records mt-1" data-hl-group="auto">
           <div class="auto-download-records__mobile">
             <label class="flex min-h-11 w-fit cursor-pointer items-center gap-2 px-2 text-xs text-[var(--ys-text-muted)]">
               <input type="checkbox" class="h-4 w-4" :checked="allAutoSelected"
@@ -82,6 +82,7 @@
             </label>
             <ul class="divide-y divide-[var(--ys-border)] border-t border-[var(--ys-border)]" aria-label="自动下载记录">
               <li v-for="r in autoDownloadRecords" :key="r.id" class="flex items-start gap-1 py-2"
+                :data-hl="hlAttr('auto', r.id)"
                 :class="autoDownloadSelected.has(r.id) ? 'bg-[var(--ys-accent-soft)]' : ''">
                 <label class="flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center">
                   <input type="checkbox" class="h-4 w-4" :checked="autoDownloadSelected.has(r.id)"
@@ -99,7 +100,8 @@
                     </span>
                   </div>
                   <div class="mt-2 flex flex-wrap items-baseline gap-x-2 gap-y-1 text-xs text-[var(--ys-text-muted)] [overflow-wrap:anywhere]">
-                    <span v-if="r.at" class="font-mono">{{ fmtAutoTime(r.at) }}</span>
+                    <!-- 请求 #3：这一列先讲「多久以前」，精确时刻退到 title / 长表。 -->
+                    <span v-if="r.at" class="font-mono tabular-nums" :title="fmtAutoTimeExact(r.at)">{{ fmtAutoTime(r.at) }}</span>
                     <span :title="autoTriggerHint(r.trigger)">{{ autoTriggerLabel(r.trigger) }}</span>
                     <span v-if="r.source || r.quality">{{ r.source ? platformName(r.source) : '' }}<template v-if="r.source && r.quality"> · </template>{{ r.quality }}</span>
                   </div>
@@ -127,13 +129,14 @@
               <tbody>
                 <tr
                   v-for="r in autoDownloadRecords" :key="r.id"
+                  :data-hl="hlAttr('auto', r.id)"
                   class="border-t border-[var(--ys-border)] align-top transition-colors hover:bg-black/[0.015]"
                 >
                   <td class="px-2 py-2">
                     <input type="checkbox" class="align-middle" :aria-label="`选择记录：${r.title || '无标题'}`"
                       :checked="autoDownloadSelected.has(r.id)" @change="toggleAutoSelect(r.id)" />
                   </td>
-                  <td class="whitespace-nowrap px-2 py-2 font-mono text-[10.5px] text-[var(--ys-text-aux)]">{{ fmtAutoTime(r.at) }}</td>
+                  <td class="whitespace-nowrap px-2 py-2 font-mono text-[10.5px] text-[var(--ys-text-aux)] tabular-nums" :title="fmtAutoTimeExact(r.at)">{{ fmtAutoTime(r.at) }}</td>
                   <td class="px-2 py-2">
                     <div class="max-w-[240px] truncate font-medium text-[var(--ys-text)]" :title="r.title">{{ r.title || '（无标题）' }}</div>
                     <div class="max-w-[240px] truncate text-[10.5px] text-[var(--ys-text-aux)]">{{ r.artist }}</div>
@@ -198,10 +201,12 @@ import { History, RefreshCw, Trash2, Eraser, Check } from 'lucide-vue-next'
 import DownloadQueueView from './DownloadQueueView.vue'
 import PlaylistDownload from './PlaylistDownload.vue'
 import { segmentOf } from '../services/navBus'
+import { hlAttr } from '../services/rowHighlight.js'
 import { AutoDownloadAPI } from '../api/client'
 import { platformName } from '../services/libraryFields'
 import { fail as failText } from '../services/userMsg'
 import { ok as notifyOk, fail as notifyFail } from '../services/feedback'
+import { fmtRelativeTime } from '../services/logTime.js'
 
 const props = defineProps({
   /** 当前音源元信息（队列视图解析直链用），由壳传入 */
@@ -271,8 +276,27 @@ function autoTriggerHint(t) {
   }
 }
 
-/** 记录时间：今天的只给时分秒，更早的带上月日 —— 一屏里最常看的是「刚刚那几次」。 */
+/**
+ * 记录时间（请求 #3）：先说「多久以前」，超过一天才退回日期。
+ *
+ * 理由：这一屏最常被问的永远是「刚刚那几次下上了吗」，而不是「11 月 3 号 14:02:07 那条」。
+ * 精确时刻没丢 —— 它在这个元素的 title 里（悬停可见），长表（桌面）同样带 title。
+ * 相对时间走 logTime 的共享 helper，和队列页、活动页口径一致，免得同一件事在
+ * 两个页面上一个写「5 分钟前」一个写「14:02」。
+ */
 function fmtAutoTime(sec) {
+  if (!sec) return ''
+  const at = sec * 1000
+  const now = nowTick.value
+  // 一天以内：相对时间（含「刚刚」）。更早的不再相对 ——「37 天前」比日期难读得多。
+  if (now - at < 24 * 3600 * 1000) {
+    return fmtRelativeTime(at, now) || fmtAutoTimeExact(sec)
+  }
+  return fmtAutoTimeExact(sec)
+}
+
+/** 精确时刻（title / 长表兜底）：今天的只给时分秒，更早的带上月日。 */
+function fmtAutoTimeExact(sec) {
   if (!sec) return ''
   const d = new Date(sec * 1000)
   const p = (n) => String(n).padStart(2, '0')
@@ -354,7 +378,41 @@ async function clearAutoDownload(ids) {
   }
 }
 
-onUnmounted(() => clearTimeout(clearArmTimer))
+/**
+ * 相对时间的「现在」刻度（请求 #3）。
+ *
+ * 「5 分钟前」不是静态值 —— 页面开着不动，它必须自己往前走，否则十分钟后还写着
+ * 5 分钟前。每 10 秒（页面可见时才走）推进一次 nowTick，格式化函数读它即自动重算。
+ * 队列页有一份同样的（那边是独立组件），两处都只有 8 行，抽成共享 hook 反而要为
+ * 一个 setInterval 多建一个文件。
+ */
+const nowTick = ref(Date.now())
+let nowTimer = 0
+function onVisibilityChange() {
+  if (document.visibilityState !== 'hidden') nowTick.value = Date.now()
+}
+
+function stopClock() {
+  clearInterval(nowTimer)
+  nowTimer = 0
+}
+function startClock() {
+  if (nowTimer) return
+  nowTimer = setInterval(() => {
+    if (document.visibilityState === 'hidden') return
+    nowTick.value = Date.now()
+  }, 10 * 1000)
+}
+onMounted(() => {
+  startClock()
+  document.addEventListener('visibilitychange', onVisibilityChange)
+})
+
+onUnmounted(() => {
+  clearTimeout(clearArmTimer)
+  stopClock()
+  document.removeEventListener('visibilitychange', onVisibilityChange)
+})
 
 // 进「自动记录」段才拉（懒加载）；深链直接落在这一段时首屏就要拉一次
 watch(sub, (s) => { if (s === 'autodl') loadAutoDownload() })

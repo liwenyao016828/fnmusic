@@ -118,8 +118,9 @@
         当前筛选条件下没有匹配的日志 —— 试试放宽级别 / 来源，或清空搜索词
       </p>
       <template v-else>
-        <div class="max-h-[min(620px,60dvh)] divide-y divide-[var(--ys-border)] overflow-y-auto">
-          <div v-for="(e, i) in visibleServer" :key="i" class="flex items-start gap-3 px-4 py-2">
+        <div class="max-h-[min(620px,60dvh)] divide-y divide-[var(--ys-border)] overflow-y-auto" data-hl-group="log">
+          <div v-for="(e, i) in visibleServer" :key="i"
+            :data-hl="hlAttr('log', logRowKey(e))" class="flex items-start gap-3 px-4 py-2">
             <!-- 显示浏览器本地时间（含日期），不再直显 NAS 的 UTC 墙钟。
                  title 里保留后端原始 RFC3339，便于与导出包逐行对照。 -->
             <span class="shrink-0 pt-0.5 font-mono text-[11px] text-gray-500" :title="e.time || e.at">{{ serverTime(e) }}</span>
@@ -212,6 +213,7 @@ import { tsOfServer, fmtLocalDateTime, fmtServerDateTime, entryTimeText } from '
 import { LEVEL_OPTIONS, collectSources, matchesQuery, serverEntryMatches, sourceText } from '../services/logFilter'
 import { fail as failText } from '../services/userMsg'
 import { fail as notifyFail } from '../services/feedback'
+import { hlAttr, logRowKey } from '../services/rowHighlight.js'
 import PageShell from './PageShell.vue'
 
 const tab = ref('server')

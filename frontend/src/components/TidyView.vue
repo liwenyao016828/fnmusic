@@ -329,7 +329,7 @@
 
           <div class="grid grid-cols-1 gap-2 sm:grid-cols-2">
             <div v-for="c in completedCards" :key="c.path" class="flex gap-2 rounded-[8px] border border-[var(--ys-border)] bg-[var(--ys-surface-sunken)] p-2">
-              <img v-if="c.hasCover" :src="c.coverUrl" :alt="c.title" class="h-14 w-14 shrink-0 rounded-[8px] object-cover" loading="lazy" />
+              <img v-if="c.hasCover && !c.coverFailed" :src="c.coverUrl" :alt="c.title" class="h-14 w-14 shrink-0 rounded-[8px] object-cover" loading="lazy" @error="c.coverFailed = true" />
               <div v-else class="flex h-14 w-14 shrink-0 items-center justify-center rounded-[8px] bg-black/[0.05]">
                 <ImageIcon class="h-4 w-4 text-[var(--ys-text-aux)]" />
               </div>
@@ -344,7 +344,7 @@
                   <span v-for="fd in cardFields(c)" :key="fd.k">
                     {{ fd.k }}
                     <b :class="['font-mono', fd.wrote ? 'text-[var(--ys-accent)]' : 'text-[var(--ys-text)]']">{{ fd.v }}</b>
-                    <i v-if="fd.wrote" class="not-italic text-[var(--ys-accent)]">✚</i>
+                    <i v-if="fd.wrote" class="not-italic text-[var(--ys-accent)]">（本次写入）</i>
                   </span>
                 </p>
               </div>

@@ -182,7 +182,7 @@
         <div
           v-for="r in nameRules"
           :key="r.id"
-          class="flex items-start gap-2 border-b border-[var(--ys-border)] px-3 py-2.5 last:border-b-0"
+          class="flex flex-wrap items-start gap-2 border-b border-[var(--ys-border)] px-3 py-2.5 last:border-b-0"
         >
           <div class="min-w-0 flex-1">
             <div class="break-all font-mono text-[11.5px] leading-snug text-[var(--ys-text-secondary)]">{{ r.regex }}</div>
@@ -201,8 +201,9 @@
             <button type="button" class="ys-btn ys-btn-sm ys-btn-ghost" @click="toggleNameRule(r)">
               {{ r.disabled ? '启用' : '停用' }}
             </button>
-            <button type="button" class="ys-btn ys-btn-sm ys-btn-ghost-danger" @click="deleteNameRule(r)">删除</button>
+            <button type="button" class="ys-btn ys-btn-sm ys-btn-ghost-danger" @click="requestDeleteNameRule(r)">{{ nameRuleArmId === r.id ? '确认删除？' : '删除' }}</button>
           </div>
+          <p v-if="nameRuleArmId === r.id" class="basis-full text-right text-[11px] text-rose-700" role="status">删除后这类文件名会回落到内置规则。5 秒内再点一次确认。</p>
         </div>
       </div>
 
@@ -218,7 +219,7 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { Sparkles } from 'lucide-vue-next'
 import { AIAPI, TidyAPI } from '../api/client'
 import InlineNotice from './InlineNotice.vue'
@@ -391,8 +392,25 @@ async function toggleNameRule(r) {
   }
 }
 
+const nameRuleArmId = ref('')
+let nameRuleArmTimer = 0
+function resetNameRuleArm() {
+  nameRuleArmId.value = ''
+  clearTimeout(nameRuleArmTimer)
+}
+function requestDeleteNameRule(r) {
+  if (nameRuleArmId.value !== r.id) {
+    resetNameRuleArm()
+    nameRuleArmId.value = r.id
+    nameRuleArmTimer = setTimeout(resetNameRuleArm, 5000)
+    return
+  }
+  resetNameRuleArm()
+  deleteNameRule(r)
+}
+onBeforeUnmount(() => clearTimeout(nameRuleArmTimer))
+
 async function deleteNameRule(r) {
-  if (!confirm('删除这条命名规则？删掉后这类文件名会回落到内置规则。')) return
   try {
     await TidyAPI.removeNameRule(r.id)
     flash("已删除")
