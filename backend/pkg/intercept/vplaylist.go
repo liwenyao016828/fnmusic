@@ -34,7 +34,15 @@ const (
 	vNMPrefix    = "online:playlist:nm:"
 
 	// vDailySize 是每日推荐的曲目数。
-	vDailySize = 20
+	vDailySize = 50
+
+	// vDailyLocalQuota 是每日推荐里**固定留给本地曲库**的名额。
+	//
+	// 与旧版「本地只补空位」不同：本地曲目现在是推荐里稳定占一份的一层
+	// （用户口中的「本地随机 10 首」）。在线层与大模型的名额加起来最多到
+	// vDailySize-vDailyLocalQuota，剩下的位置**只给本地**，不会被在线推荐挤掉。
+	// 本地曲库本身不够时，才把空位交还在线层补满。
+	vDailyLocalQuota = 10
 	// vHotSize 是热门推荐的曲目数上限。
 	vHotSize = 50
 
@@ -52,8 +60,9 @@ const (
 	// vDailyRecentPlayWindow 是每日推荐「最近播放」的排除窗口：最近这么多次播放过的
 	// 曲目不再推给他。
 	//
-	// 为什么是**窗口**而不是全部历史：历史最多留 500 条，而每日推荐只有 20 个名额、
-	// 候选来自关键词搜索。把 500 首都排除掉会先把候选池吃干净 —— 那是「推荐变少」，
+	// 为什么是**窗口**而不是全部历史：历史最多留 500 条，而每日推荐虽有 50 个名额，
+	// 但真正来自关键词搜索的只有 40 个（另 10 个留给本地、25 个可给大模型）。
+	// 把 500 首都排除掉会先把候选池吃干净 —— 那是「推荐变少」，
 	// 不是「推荐变准」。20 与参考实现的口径一致（`recommend.py:43` 的 `SEED_LIMIT`：
 	// 它把最近播放当种子收集，`collect_exclude_sets` 再把这批种子整体当排除集）。
 	vDailyRecentPlayWindow = 20
@@ -170,14 +179,15 @@ func vNMGUID(id string) string { return vNMPrefix + strings.TrimSpace(id) }
 //
 // # 三层
 //
-//	在线推荐（按种子搜） → 大模型推荐（预留 vDailyLLMQuota 个名额） → 本地兜底（补空位）
+//	在线推荐（按种子搜） → 大模型推荐（预留 vDailyLLMQuota 个名额） → 本地随机（固定 vDailyLocalQuota 个名额）
 //
 // 中间那层是 v2.1.118 加的，全在 `vdaily_llm.go`：拿最近播放 / 收藏当种子问大模型，
 // 模型给的歌名再走一遍搜索 + 匹配 + 可播过滤。它**不在场时（没注入 / 开关关着 /
 // 没配置 / 超时 / 空回复）配额就是 0**，下面走的代码路径与加它之前逐字节相同。
 //
-// 本地兜底用**本地已有文件**的曲目补满空位（见 `localDailyFill`）—— 只补空位，
-// 在线推荐永远排在前面。
+// 最后一层用**本地已有文件**的曲目（见 `localDailyFill`）：固定占 vDailyLocalQuota 个
+// 名额，在线 + 大模型加起来也吃不掉它；只有在线与大模型的候选**不足**时它才多补
+// 空位。在线推荐永远排在前面。
 func (i *Interceptor) dailyPlaylist(ctx context.Context, r *http.Request, now time.Time) vPlaylist {
 	user := i.userKey(r)
 	// 记下「这个用户今天来过」：每日推荐预构建（daily_prebuild.go）只给认识的用户
@@ -195,6 +205,8 @@ func (i *Interceptor) dailyPlaylistFor(ctx context.Context, user string, now tim
 	seeds := i.dailySeeds(user, now)
 
 	quota := i.llmQuota()
+	// 在线层 + 大模型层加起来最多填到这里，剩下的 vDailyLocalQuota 个名额留给本地。
+	remoteTarget := vDailySize - vDailyLocalQuota
 
 	// ⚠️ 顺序要紧：大模型这一路**先发出去**，再去做在线搜索。
 	//
@@ -206,26 +218,33 @@ func (i *Interceptor) dailyPlaylistFor(ctx context.Context, user string, now tim
 	out := make([]online.Track, 0, vDailySize)
 	seen := make(map[string]bool, vDailySize*2)
 
-	i.fillOnline(ctx, seeds, ex, seen, &out, vDailySize-quota)
+	i.fillOnline(ctx, seeds, ex, seen, &out, remoteTarget-quota)
 
 	if llm != nil {
-		i.fillFromLLM(llm, deadline, ex, seen, &out, vDailySize)
+		i.fillFromLLM(llm, deadline, ex, seen, &out, remoteTarget)
 	}
 
 	// 大模型那一层没把预留的名额交满（超时 / 空回复 / 匹配不上 / 全被排除集滤掉）时，
-	// 把名额**还给在线层**：开了这个开关不该让推荐变少，也不该让本地兜底去顶它的位。
+	// 把名额**还给在线层**：开了这个开关不该让推荐变少，也不该让本地层去顶它的位。
 	// 配额为 0 时这一步整个不执行 —— 加这一层之前是几次搜索，之后还是几次。
-	if llm != nil && len(out) < vDailySize {
-		i.fillOnline(ctx, seeds, ex, seen, &out, vDailySize)
+	if llm != nil && len(out) < remoteTarget {
+		i.fillOnline(ctx, seeds, ex, seen, &out, remoteTarget)
 	}
 
-	// 本地兜底：**只在在线候选不够时**、且只补空位。它绝不能挤掉在线推荐的位置 ——
-	// 在线的「没听过的新歌」才是推荐的主体，本地那批只是让他不至于点开一个空歌单。
+	// 本地随机层：固定占 vDailyLocalQuota 个名额 —— 即使在线 + 大模型把 remoteTarget
+	// 填满，这 10 首也不会被挤掉。在线/大模型不够时它顺带多补空位（兜底属性保留）。
 	if len(out) < vDailySize {
 		for _, t := range i.localDailyFill(ex, seen, now, vDailySize-len(out)) {
 			seen[t.RealID()] = true
 			out = append(out, t)
 		}
+	}
+
+	// 本地曲库不够 10 首时，把剩下的空位交回在线层补满 50 首。
+	// 这时列表里本地不足 10 首是客观限制（硬盘上没有那么多能推的歌），
+	// 但至少不会给一个比 50 首短得多的歌单。
+	if len(out) < vDailySize {
+		i.fillOnline(ctx, seeds, ex, seen, &out, vDailySize)
 	}
 
 	ts := now.Unix()

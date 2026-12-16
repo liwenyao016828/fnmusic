@@ -40,7 +40,11 @@ const (
 	// RecommendDefaultCount 是调用方没指定条数时问模型要几条。
 	RecommendDefaultCount = 10
 	// RecommendMaxCount 是要模型最多给几条。
-	RecommendMaxCount = 20
+	//
+	// 与每日推荐的大模型名额（vDailyLLMQuota = 25）对齐：请求侧要 50 条候选
+	// （2 倍于预留名额，供搜索/匹配/排除集三道筛），解析侧的上限也得跟着抬到
+	// 50，否则模型给了 50 条也会被这里砍回 20，一半名额根本填不满。
+	RecommendMaxCount = 50
 )
 
 // RecommendSeed 是一条种子（用户听过或收藏过的一首歌）。

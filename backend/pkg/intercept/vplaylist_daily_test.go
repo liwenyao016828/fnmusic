@@ -19,8 +19,8 @@ import (
 // 这一层改动有两个容易写错的地方，用例重点盯它们：
 //  1. **排除的是曲目身份，不是虚拟 id 字符串** —— 同一首歌换个平台就是另一个
 //     虚拟 id，只比 id 会把刚听完的歌换个平台又推一遍。
-//  2. **本地兜底只补空位** —— 它一抢位置，推荐就从「没听过的新歌」变成
-//     「他硬盘上那几首」。
+//  2. **本地层固定占 10 席**（vDailyLocalQuota）—— 在线/大模型再多也挤不掉它，
+//     但它必须排在在线推荐之后，且在线候选不够时它才多补空位。
 
 // ── 造数据的小工具 ──────────────────────────────────────────────────────
 
@@ -226,10 +226,11 @@ func TestHotPlaylistDoesNotExcludePlayed(t *testing.T) {
 
 // ── 本地曲库兜底 ────────────────────────────────────────────────────────
 
-// TestDailyLocalFallbackOnlyFillsGaps 是任务 C-2 的主用例：
-// 在线够就一首本地都不进；在线不够才补空位，而且**排在在线之后**。
-func TestDailyLocalFallbackOnlyFillsGaps(t *testing.T) {
-	t.Run("在线够时一首本地都不进", func(t *testing.T) {
+// TestDailyLocalFallbackReservesQuota 是本地层的主用例：
+// 在线够满时本地仍固定占 vDailyLocalQuota 席、且排在在线之后；在线不够时
+// 本地多补空位，但同样排在在线之后。
+func TestDailyLocalFallbackReservesQuota(t *testing.T) {
+	t.Run("在线够时本地仍占 10 席", func(t *testing.T) {
 		h := newHarness(t)
 		playable := map[string]bool{}
 		songs := make([]search.UnifiedSong, 0, vDailySize)
@@ -239,14 +240,37 @@ func TestDailyLocalFallbackOnlyFillsGaps(t *testing.T) {
 			songs = append(songs, song(id, fmt.Sprintf("在线%d", i), "A"))
 		}
 		h.setOnline(playable, songs...)
-		localTrack(t, h, "l1", "本地甲", "L")
+		// 本地池比配额多给两首：多了也不许挤在线的位置。
+		for i := 0; i < vDailyLocalQuota+2; i++ {
+			localTrack(t, h, fmt.Sprintf("l%d", i), fmt.Sprintf("本地%02d", i), "L")
+		}
 
 		got := titlesOf(dailyList(t, h))
 		if len(got) != vDailySize {
 			t.Fatalf("在线给满时该正好 %d 首，得到 %d：%v", vDailySize, len(got), got)
 		}
-		if contains(got, "本地甲") {
-			t.Fatalf("⚠️ 在线候选够时本地兜底一首都不该进（不能抢在线推荐的位置）：%v", got)
+		// 正好 vDailyLocalQuota 首本地，排在 40 首在线之后。
+		local := 0
+		for _, name := range got {
+			if strings.HasPrefix(name, "本地") {
+				local++
+			}
+		}
+		if local != vDailyLocalQuota {
+			t.Fatalf("本地该固定占 %d 席，实际 %d：%v", vDailyLocalQuota, local, got)
+		}
+		firstLocal := -1
+		for idx, name := range got {
+			if strings.HasPrefix(name, "本地") {
+				firstLocal = idx
+				break
+			}
+		}
+		if firstLocal != vDailySize-vDailyLocalQuota {
+			t.Fatalf("本地必须排在在线之后（该从第 %d 位开始），得到 %v", vDailySize-vDailyLocalQuota, got)
+		}
+		if !contains(got[:firstLocal], "在线0") {
+			t.Fatalf("前 %d 位该全是在线曲目：%v", firstLocal, got)
 		}
 	})
 

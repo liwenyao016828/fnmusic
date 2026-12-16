@@ -18,7 +18,7 @@ import (
 //
 // 这一层有四条硬约束，用例逐条盯：
 //  1. **开关关着 / 没注入 / 没配置 / 超时 / 空回复 → 这一层整个不存在**，
-//     每日推荐照常交在线 + 本地两层，不多不少 20 首；
+//     每日推荐照常交在线 + 本地两层（在线最多 40 + 本地固定 10，共 50 首）；
 //  2. **模型的文字不可信** —— 必须走搜索 + `sameTitle` + 可播过滤，不能直接进列表；
 //  3. **发出去的只有歌名 / 歌手 / 专辑**，没有时间戳、平台、id；
 //  4. **不许每次请求都打模型**（按 (用户, 当天) 缓存）。
@@ -207,7 +207,8 @@ func (f *llmFixture) sharedUser(t *testing.T) string {
 }
 
 // llmBaseline 是多数用例的起点：用户听过「在线歌手」的一首歌（于是种子词里
-// 有「在线歌手」），那个关键词能搜出 20 首在线曲目。
+// 有「在线歌手」），那个关键词能搜出 60 首在线曲目 —— 够把 40 个在线名额填满、
+// 还能顶住「本地不够时在线补满 50」的那次追加搜索。
 //
 // 返回 fixture 与那个用户键。
 func llmBaseline(t *testing.T) (*llmFixture, string) {
@@ -221,7 +222,7 @@ func llmBaseline(t *testing.T) (*llmFixture, string) {
 		Platform: "wy", PlatformID: "seed", Title: "种子曲", Artists: []string{"在线歌手"},
 	}, time.Now().Unix())
 
-	f.addKeyword(t, "在线歌手", onlineSongs("在线", 20)...)
+	f.addKeyword(t, "在线歌手", onlineSongs("在线", 60)...)
 	return f, user
 }
 
@@ -309,7 +310,7 @@ func TestDailyLLMQuotaNeedsBothGates(t *testing.T) {
 
 // TestDailyLLMUsesReservedQuota 钉住「预留名额」这条设计（而不是「只补空位」）。
 //
-// 在线层能自己填满 20 首 —— 照参考实现那样「只补空位」，这一层永远不会运行。
+// 在线层能自己填满 40 首 —— 照参考实现那样「只补空位」，这一层永远不会运行。
 func TestDailyLLMUsesReservedQuota(t *testing.T) {
 	f, _ := llmBaseline(t)
 	f.setSwitch(true)
@@ -365,7 +366,7 @@ func TestDailyLLMGivesQuotaBackWhenModelFails(t *testing.T) {
 			t.Errorf("模型胡说的歌不该进列表：%q", bad)
 		}
 	}
-	// 名额该还给在线层：20 首全是「在线」那批。
+	// 名额该还给在线层：50 首全是「在线」那批。
 	if n := len(got); n != vDailySize {
 		t.Fatalf("在线层该补满，得到 %d 首", n)
 	}
@@ -727,14 +728,14 @@ func TestArtistMatches(t *testing.T) {
 }
 
 // TestDailyLLMDedupeIsVisibleToLocalFallback 钉住「这一层写回的 `seen` 对后面的
-// 本地兜底是有效的」。
+// 本地层是有效的」。
 //
 // 场景：模型推荐的那首**同时也在本地曲库里**（同一平台同一 id —— 边听边下 /
 // 收藏自动下载之后就是这种状态）。大模型层先入列，本地兜底必须看到 `seen` 里已经有
 // 它，否则同一首歌会在列表里出现两次。
 //
-// ⚠️ 在线池故意只给 10 首：不这样的话在线层会把 20 个名额填满，本地兜底根本不会
-// 运行 —— 这条用例就会「验了一件没发生的事」（变异校验抓到过）。
+// ⚠️ 在线池故意只给 10 首：这样总数钉在「在线 10 + 大模型 1 = 11」，本地层
+// 想补也补不出东西（唯一的本地曲目就是那首被 seen 的），断言干净。
 func TestDailyLLMDedupeIsVisibleToLocalFallback(t *testing.T) {
 	f, user := llmBaseline(t)
 	f.addKeyword(t, "在线歌手", onlineSongs("在线", 10)...)
