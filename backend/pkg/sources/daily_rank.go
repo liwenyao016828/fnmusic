@@ -25,6 +25,9 @@ type DailyRankOptions struct {
 	Hour    func() int
 	Days    func() int
 	Now     func() time.Time
+	// BeforeRank 在写池之前跑（main.go 里接的是「立刻测一遍所有源」）。
+	// 留空时只按账本里已有的成绩重排，老调用方不受影响。
+	BeforeRank func()
 }
 
 func (m *Manager) nowFn(opt DailyRankOptions) func() time.Time {
@@ -76,6 +79,11 @@ func (m *Manager) dailyRankTick(opt DailyRankOptions, now time.Time) {
 	m.rankMu.Unlock()
 	if ranToday {
 		return
+	}
+	if opt.BeforeRank != nil {
+		// 先拿到当天所有源的成绩再排名；这一步可能要几分钟（逐源取链），
+		// 跑在 StartDailyRank 的后台 goroutine 里，不占 HTTP 请求。
+		opt.BeforeRank()
 	}
 	m.applyDailyRank(opt, today)
 }

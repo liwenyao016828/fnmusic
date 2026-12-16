@@ -125,6 +125,10 @@ func main() {
 	// 它的方法值：洛雪音源脚本的搜索也要进下载源池（见 pkg/intercept/lxsource.go）。
 	// **起停仍由下面那个块负责** —— 这里只是拿着句柄，不 Apply。
 	lxn := lxnode.New()
+	// 测速专用宿主：与上面那个「只装启用池脚本」的宿主分开进程 / 端口 / 目录。
+	// 这里装的是**所有**有正文的音源，否则没被套用的源永远拿不到服务端样本，
+	// 4 点重排只能在当前池里打转（用户 2026-12-16）。
+	probeLxn := lxnode.New()
 
 	// 3. 音乐入口接管（可选，默认关闭）
 	//
@@ -557,6 +561,54 @@ func main() {
 	)
 	defer lxn.Stop()
 
+	// 测速宿主：独立进程 / 独立端口 / 独立脚本目录。下载与搜索仍只认用户启用的
+	// 那些脚本（上面的 lxn）；这里把**所有**音源脚本都装进去，让服务端测速能覆盖
+	// 没被套用的源。两个宿主的端口不同，各自的陈旧进程清理互不影响。
+	applyProbeHost := func() {
+		c := cfgMgr.Get()
+		entries := make([]lxnode.ScriptEntry, 0, len(c.CustomSources))
+		for _, cs := range c.CustomSources {
+			if strings.TrimSpace(cs.Script) == "" || strings.TrimSpace(cs.Name) == "" {
+				continue
+			}
+			entries = append(entries, lxnode.ScriptEntry{ID: cs.ID, Name: cs.Name, Body: cs.Script})
+		}
+		probeDir := filepath.Join(*dataDir, "probe_sources")
+		if err := lxnode.SyncScriptFiles(probeDir, lxnode.AssignScriptFiles(entries)); err != nil {
+			log.Printf("[LXPROBE] 测速脚本落盘失败：%v", err)
+		} else {
+			log.Printf("[LXPROBE] 测速脚本已同步 %d 个 → %s", len(entries), probeDir)
+		}
+		basePort := c.LXServerPort
+		if basePort <= 0 {
+			basePort = 8920
+		}
+		probePort := basePort + 1
+		if probePort > 65535 {
+			probePort = basePort - 1
+		}
+		probeLxn.Apply(lxnode.Config{
+			Enabled: c.LXServerOn() && c.AutoProbeOn(),
+			NodeBin: "node",
+			Script:  filepath.Join(filepath.Dir(sidecarSourceDir()), "lx_host", "server.mjs"),
+			Dir:     probeDir,
+			Port:    probePort,
+		})
+		// 脚本目录每次配置变更都会重落；宿主只在启动时 loadAll 一次，
+		// 所以改完脚本必须 Reload（与 applyLXHost 同一条理由）。
+		if probeLxn.Status()["state"] == lxnode.StateReady {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, err := probeLxn.Reload(ctx)
+			cancel()
+			if err != nil {
+				log.Printf("[LXPROBE] 测速宿主脚本重载失败：%v", err)
+			}
+		}
+	}
+	applyProbeHost()
+	cfgMgr.OnUpdate(func(config.AppConfig) { applyProbeHost() })
+	defer probeLxn.Stop()
+
 	// 后端托管的下载队列：**唯一**的下载执行者（见 pkg/backenddl 包注释）。
 	//
 	// 浏览器关掉也照下 —— 取链（原生 / musicdl / 洛雪宿主）与落盘（本机
@@ -746,66 +798,25 @@ func main() {
 		TopN:    func() int { return cfgMgr.Get().DailyTopLimit() },
 		Hour:    func() int { return cfgMgr.Get().DailyTopHour() },
 		Days:    func() int { return cfgMgr.Get().DailyTopDays() },
+		// 到点先测一遍所有源，再按刚拿到的成绩选前 N 个（自动测速关着时是空操作）。
+		BeforeRank: func() { sourcesMgr.RunAutoProbeOnce(time.Now()) },
 	})
 
 	// 服务端自动测速（2026-12-06 用户：「前面说的自动测试，后段不能测试吗？
 	// 页面不可能一直挂着啊」）。v2.41.0 的巡检定时器活在音源页里，关掉标签页就停，
 	// 成绩单于是停在最后一次开页那天 —— 每日重排读的还是那个旧桶，池子永远不动。
-	// 洛雪宿主本来就跑在本进程里（lxn），取链根本不需要浏览器，所以搬过来：
-	// 每 AutoProbeEvery 小时按脚本逐个源取一次 128k 直链，结果记进同一本账。
+	// 洛雪宿主本来就跑在本进程里（测速专用的 probeLxn），取链根本不需要浏览器，
+	// 所以搬过来：每 AutoProbeEvery 小时按脚本逐个源取一次 128k 直链，
+	// 结果记进同一本账。目标覆盖**所有**音源，不只启用池里的那几个。
 	stopAutoProbe := sourcesMgr.StartAutoProbe(sources.AutoProbeOptions{
 		Enabled: func() bool { return cfgMgr.Get().AutoProbeOn() },
 		Every: func() time.Duration {
 			return time.Duration(cfgMgr.Get().AutoProbeEvery()) * time.Hour
 		},
 		Targets: func() []sources.ProbeTarget {
-			cfg := cfgMgr.Get()
-			entries := make([]lxnode.ScriptEntry, 0, len(cfg.CustomSources))
-			for _, cs := range cfg.CustomSources {
-				entries = append(entries, lxnode.ScriptEntry{ID: cs.ID, Name: cs.Name, Body: cs.Script})
-			}
-			// 文件名必须与落盘 / 取链白名单同一套规则（AssignScriptFiles）：
-			// 猜错文件名 = 测一个宿主里不存在的脚本，全绿变全红。
-			files := make(map[string]string, len(entries))
-			for _, f := range lxnode.AssignScriptFiles(entries) {
-				files[f.ID] = f.File
-			}
-			// 只测**宿主里真有脚本**的源。宿主目录是「启用池专用」的（applyLXHost
-			// 只落池里的那些），池外的源在宿主里没有文件，探它只会得到
-			// 「选中的洛雪音源在宿主里不存在」—— 那会把 14 个源全记成 0 分，
-			// 等于用服务端成绩把排名锁死在池内。池外的源仍由页面巡检记分。
-			lxDir := filepath.Join(*dataDir, "lx_sources")
-			byID := make(map[string]config.CustomSource, len(cfg.CustomSources))
-			for _, cs := range cfg.CustomSources {
-				byID[cs.ID] = cs
-			}
-			// 池内的先测：一轮跑到一半被打断时，先保住「正在用的这几个」的成绩。
-			out := make([]sources.ProbeTarget, 0, len(cfg.CustomSources))
-			seen := make(map[string]bool, len(cfg.CustomSources))
-			add := func(id string) {
-				cs, ok := byID[id]
-				if !ok || seen[id] {
-					return
-				}
-				file := files[id]
-				if file == "" {
-					return // 空脚本：没落进宿主
-				}
-				if _, err := os.Stat(filepath.Join(lxDir, file)); err != nil {
-					return // 池外：宿主里没有这个脚本，测不了
-				}
-				seen[id] = true
-				out = append(out, sources.ProbeTarget{ID: id, Name: cs.Name, Script: file})
-			}
-			for _, id := range cfg.ActiveIDs() {
-				add(id)
-			}
-			for _, cs := range cfg.CustomSources {
-				add(cs.ID)
-			}
-			return out
+			return sources.ProbeTargetsForConfig(cfgMgr.Get(), filepath.Join(*dataDir, "probe_sources"))
 		},
-		Resolver: lxn,
+		Resolver: probeLxn,
 	})
 
 	serveErr := make(chan error, 1)

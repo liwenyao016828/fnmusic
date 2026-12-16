@@ -113,6 +113,10 @@ func (m *Manager) StartAutoProbe(opt AutoProbeOptions) (stop func()) {
 		now = time.Now
 	}
 	done := make(chan struct{})
+	// 留一份给夜间重排：到点后先用这套依赖跑一轮全源测速，再按新成绩选前 N 个。
+	m.probeMu.Lock()
+	m.autoOpt = &opt
+	m.probeMu.Unlock()
 	go func() {
 		t := time.NewTicker(autoProbeTick)
 		defer t.Stop()
@@ -129,7 +133,26 @@ func (m *Manager) StartAutoProbe(opt AutoProbeOptions) (stop func()) {
 			}
 		}
 	}()
-	return func() { close(done) }
+	return func() {
+		close(done)
+		m.probeMu.Lock()
+		m.autoOpt = nil
+		m.probeMu.Unlock()
+	}
+}
+
+// RunAutoProbeOnce 立刻跑一轮自动测速（与 Scheduler 共用同一把 probing 锁）。
+//
+// 给每日重排用：4 点先测一遍所有源，再按当天成绩换池。正在跑的一轮不会被打断，
+// 这种情况下直接返回 0,0 —— 重排照常按账本里已有的样本进行，不会卡在锁上。
+func (m *Manager) RunAutoProbeOnce(now time.Time) (ok, fail int) {
+	m.probeMu.Lock()
+	opt := m.autoOpt
+	m.probeMu.Unlock()
+	if opt == nil || opt.Enabled == nil || !opt.Enabled() || opt.Resolver == nil || opt.Targets == nil {
+		return 0, 0
+	}
+	return m.runAutoProbe(*opt, now)
 }
 
 func (m *Manager) autoProbeTick(opt AutoProbeOptions, now, startedAt time.Time) {

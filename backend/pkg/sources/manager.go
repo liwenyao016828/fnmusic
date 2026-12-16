@@ -56,6 +56,8 @@ type Manager struct {
 	lastProbe        autoProbeRound
 	lastProbeSkipped bool
 	lastProbeErr     string
+	// autoOpt 是 StartAutoProbe 存下的配置，给夜间重排前那轮「立刻全源测速」用。
+	autoOpt *AutoProbeOptions
 }
 
 func NewManager(cfgMgr *config.ConfigManager, _ interface{}, _ string) *Manager {

@@ -306,3 +306,28 @@ func TestDailyRankOtherConfigDefaults(t *testing.T) {
 		t.Fatalf("越界应夹回缺省/上限：n=%d h=%d d=%d", cfg.DailyTopLimit(), cfg.DailyTopHour(), cfg.DailyTopDays())
 	}
 }
+
+// 每日成绩单（2026-12-16）：重排前先测一轮全源，再用刚拿到的成绩选前 N 个。
+func TestDailyRankRunsProbeBeforeRewritingPool(t *testing.T) {
+	m := newTestManager(t)
+	seedThree(t, m)
+	stats := newTestStats(t)
+	m.AttachProbeStats(stats)
+
+	now := time.Date(2026, 12, 2, 4, 0, 0, 0, time.Local)
+	opt := dailyRankOpts(m, now, 1)
+	called := false
+	opt.BeforeRank = func() {
+		called = true
+		// 重排前才到手的成绩必须参与当天排名，证明顺序是「先测后排」。
+		stats.RecordCounts("custom_b", 9, 0)
+	}
+
+	m.dailyRankTick(opt, now)
+	if !called {
+		t.Fatal("到点应先跑测速再重排")
+	}
+	if got := m.cfgMgr.Get().ActiveIDs(); len(got) != 1 || got[0] != "custom_b" {
+		t.Fatalf("应按重排前刚测出来的成绩选出 [custom_b]，得到 %v", got)
+	}
+}
